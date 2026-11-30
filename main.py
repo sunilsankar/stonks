@@ -754,6 +754,18 @@ def main():
         )
         return
 
+    import sys
+
+    if "--scan" in sys.argv:
+        console.print("[bold yellow]Running one-time scan (dry run, no orders)...[/bold yellow]")
+        analyze(str(config.tickers.file_path))
+        return
+
+    if "--now" in sys.argv or "--once" in sys.argv:
+        console.print("[bold yellow]Running one immediate trading cycle...[/bold yellow]")
+        run_trading_cycle()
+        return
+
     bot_main()
 
 

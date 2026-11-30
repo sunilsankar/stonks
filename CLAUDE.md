@@ -31,6 +31,12 @@ uv sync
 # All configuration is in config.py or via environment variables
 uv run python main.py
 
+# Force an immediate scan only (dry run, prints setups, places zero orders)
+uv run python main.py --scan
+
+# Force an immediate trading cycle (scan + exit checks + order execution)
+uv run python main.py --now
+
 # Run the monitoring dashboard (accessible on LAN at http://<ip>:8000)
 uv run python dashboard.py
 
