@@ -1,3 +1,5 @@
+import logging
+from logging.handlers import RotatingFileHandler
 import time
 from datetime import datetime, timedelta
 from typing import Literal
@@ -53,10 +55,46 @@ class TradeIdea(BaseModel):
         return self.model_dump()
 
 
-console = Console()
+# shortcut: plain-text TeeConsole wrapper instead of full logging framework migration, upgrade when structured log sinks needed
+class TeeConsole:
+    """Tees Rich console output to terminal and a rotating plain-text log file."""
+
+    def __init__(
+        self,
+        log_path: str = "bot.log",
+        max_bytes: int = 1_000_000,
+        backup_count: int = 2,
+    ):
+        self._term = Console()
+        self._file_console = Console(no_color=True, width=120)
+        self._handler = RotatingFileHandler(
+            log_path, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8"
+        )
+        self._handler.setFormatter(
+            logging.Formatter("%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
+        )
+
+    def print(self, *args, **kwargs):
+        self._term.print(*args, **kwargs)
+        with self._file_console.capture() as capture:
+            self._file_console.print(*args, **kwargs)
+        text = capture.get().rstrip()
+        if text:
+            record = logging.LogRecord("bot", logging.INFO, "", 0, text, (), None)
+            self._handler.emit(record)
+
+    def __getattr__(self, name):
+        return getattr(self._term, name)
+
+
+console = TeeConsole()
+# In non-configured mode, instantiate client with dummy credentials so methods are typed
 trading_client = TradingClient(
-    config.alpaca.api_key, config.alpaca.secret_key, paper=config.alpaca.paper_trading
+    config.alpaca.api_key or "DUMMY",
+    config.alpaca.secret_key or "DUMMY",
+    paper=config.alpaca.paper_trading,
 )
+has_valid_credentials = bool(config.alpaca.api_key and config.alpaca.secret_key)
 
 EASTERN = pytz.timezone(config.timezone)
 
@@ -706,6 +744,13 @@ def main():
         console.print("[red]Error: At least one exit mode must be enabled[/red]")
         console.print(
             "[dim]Set EMA_EXIT=true, MAX_DAYS > 0, and/or TRAILING_STOP=true in your .env file[/dim]"
+        )
+        return
+
+    if not has_valid_credentials:
+        console.print("[red]Error: Alpaca API credentials missing or invalid[/red]")
+        console.print(
+            "[dim]Set ALPACA_API_KEY and ALPACA_SECRET_KEY in your .env file[/dim]"
         )
         return
 

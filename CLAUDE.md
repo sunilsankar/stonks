@@ -31,6 +31,9 @@ uv sync
 # All configuration is in config.py or via environment variables
 uv run python main.py
 
+# Run the monitoring dashboard (accessible on LAN at http://<ip>:8000)
+uv run python dashboard.py
+
 # Lint and format
 uv run ruff check .
 uv run ruff format .

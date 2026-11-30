@@ -10,3 +10,7 @@ wheels/
 .venv
 .env
 .mcp.json
+
+# Local runtime database and logs
+stonks.db*
+bot.log*

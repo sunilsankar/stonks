@@ -1,0 +1,793 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="utf-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Stonks Trading Dashboard</title>
+  <style>
+    :root {
+      --bg: #0d1117;
+      --card-bg: #161b22;
+      --card-border: #30363d;
+      --text: #c9d1d9;
+      --text-muted: #8b949e;
+      --text-bright: #f0f6fc;
+      --green: #2ea043;
+      --green-light: #3fb950;
+      --green-bg: rgba(46, 160, 67, 0.15);
+      --red: #da3633;
+      --red-light: #f85149;
+      --red-bg: rgba(218, 54, 51, 0.15);
+      --blue: #58a6ff;
+      --blue-bg: rgba(88, 166, 255, 0.12);
+      --yellow: #d29922;
+      --yellow-bg: rgba(210, 153, 34, 0.15);
+      --radius: 8px;
+    }
+
+    * { box-sizing: border-box; margin: 0; padding: 0; }
+
+    body {
+      background-color: var(--bg);
+      color: var(--text);
+      font-family: -apple-system, BlinkMacSystemFont, "Segoe UI", Roboto, Helvetica, Arial, sans-serif;
+      line-height: 1.5;
+      padding: 16px 20px 32px;
+    }
+
+    .container {
+      max-width: 1280px;
+      margin: 0 auto;
+      display: flex;
+      flex-direction: column;
+      gap: 16px;
+    }
+
+    /* Header */
+    header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 12px;
+      padding-bottom: 8px;
+      border-bottom: 1px solid var(--card-border);
+    }
+
+    .logo-group {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+    }
+
+    h1 {
+      font-size: 1.25rem;
+      font-weight: 700;
+      color: var(--text-bright);
+      letter-spacing: -0.02em;
+    }
+
+    .badge {
+      font-size: 0.75rem;
+      font-weight: 600;
+      padding: 2px 8px;
+      border-radius: 12px;
+      text-transform: uppercase;
+      letter-spacing: 0.04em;
+    }
+    .badge-paper { background: var(--yellow-bg); color: var(--yellow); border: 1px solid var(--yellow); }
+    .badge-live { background: var(--green-bg); color: var(--green-light); border: 1px solid var(--green); }
+    .badge-long { background: var(--green-bg); color: var(--green-light); }
+    .badge-short { background: var(--red-bg); color: var(--red-light); }
+    .badge-order { background: var(--blue-bg); color: var(--blue); }
+
+    .header-status {
+      display: flex;
+      align-items: center;
+      gap: 8px;
+      font-size: 0.85rem;
+      color: var(--text-muted);
+    }
+
+    .pulse-dot {
+      width: 8px;
+      height: 8px;
+      border-radius: 50%;
+      background: var(--green-light);
+      box-shadow: 0 0 6px var(--green-light);
+    }
+    .pulse-dot.error { background: var(--red-light); box-shadow: 0 0 6px var(--red-light); }
+
+    /* Alert Banner */
+    .banner {
+      display: none;
+      background: var(--yellow-bg);
+      border: 1px solid var(--yellow);
+      color: #e3b341;
+      padding: 10px 14px;
+      border-radius: var(--radius);
+      font-size: 0.88rem;
+    }
+    .banner.error {
+      background: var(--red-bg);
+      border-color: var(--red);
+      color: var(--red-light);
+    }
+
+    /* Metric Cards Grid */
+    .metrics-grid {
+      display: grid;
+      grid-template-columns: repeat(auto-fit, minmax(240px, 1fr));
+      gap: 14px;
+    }
+
+    .card {
+      background: var(--card-bg);
+      border: 1px solid var(--card-border);
+      border-radius: var(--radius);
+      padding: 16px;
+    }
+
+    .card-title {
+      font-size: 0.8rem;
+      font-weight: 600;
+      text-transform: uppercase;
+      color: var(--text-muted);
+      letter-spacing: 0.05em;
+      margin-bottom: 6px;
+    }
+
+    .card-value {
+      font-size: 1.65rem;
+      font-weight: 700;
+      color: var(--text-bright);
+      line-height: 1.2;
+    }
+
+    .card-sub {
+      font-size: 0.85rem;
+      margin-top: 6px;
+      color: var(--text-muted);
+    }
+
+    .positive { color: var(--green-light); }
+    .negative { color: var(--red-light); }
+
+    /* Chart Card */
+    .chart-card {
+      display: flex;
+      flex-direction: column;
+      gap: 12px;
+    }
+
+    .chart-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .range-selector {
+      display: flex;
+      gap: 4px;
+      background: #0d1117;
+      padding: 3px;
+      border-radius: 6px;
+      border: 1px solid var(--card-border);
+    }
+
+    .range-btn {
+      background: transparent;
+      border: none;
+      color: var(--text-muted);
+      padding: 4px 12px;
+      border-radius: 4px;
+      font-size: 0.8rem;
+      font-weight: 600;
+      cursor: pointer;
+      transition: all 0.15s ease;
+    }
+
+    .range-btn:hover { color: var(--text-bright); }
+    .range-btn.active {
+      background: var(--card-bg);
+      color: var(--blue);
+      border: 1px solid var(--card-border);
+    }
+
+    .canvas-wrap {
+      position: relative;
+      width: 100%;
+      height: 260px;
+    }
+
+    canvas {
+      width: 100%;
+      height: 100%;
+      display: block;
+    }
+
+    .chart-tooltip {
+      position: absolute;
+      display: none;
+      background: #010409;
+      border: 1px solid var(--card-border);
+      padding: 6px 10px;
+      border-radius: 4px;
+      font-size: 0.8rem;
+      pointer-events: none;
+      z-index: 10;
+      box-shadow: 0 4px 12px rgba(0,0,0,0.4);
+    }
+
+    /* Tables */
+    .tables-grid {
+      display: grid;
+      grid-template-columns: 1fr;
+      gap: 16px;
+    }
+
+    @media (min-width: 960px) {
+      .tables-grid {
+        grid-template-columns: 1fr 1fr;
+      }
+    }
+
+    .table-card {
+      overflow: hidden;
+      display: flex;
+      flex-direction: column;
+    }
+
+    .table-wrap {
+      overflow-x: auto;
+      max-height: 280px;
+      overflow-y: auto;
+    }
+
+    table {
+      width: 100%;
+      border-collapse: collapse;
+      font-size: 0.85rem;
+      text-align: left;
+    }
+
+    th {
+      background: #0d1117;
+      color: var(--text-muted);
+      font-weight: 600;
+      font-size: 0.75rem;
+      text-transform: uppercase;
+      letter-spacing: 0.05em;
+      padding: 10px 12px;
+      border-bottom: 1px solid var(--card-border);
+      position: sticky;
+      top: 0;
+      z-index: 2;
+    }
+
+    td {
+      padding: 10px 12px;
+      border-bottom: 1px solid #21262d;
+      white-space: nowrap;
+    }
+
+    tr:last-child td { border-bottom: none; }
+    tr:hover td { background: rgba(255, 255, 255, 0.02); }
+
+    .empty-state {
+      padding: 32px 16px;
+      text-align: center;
+      color: var(--text-muted);
+      font-size: 0.85rem;
+    }
+
+    /* Logs Terminal */
+    .log-card {
+      display: flex;
+      flex-direction: column;
+      gap: 10px;
+    }
+
+    .log-header {
+      display: flex;
+      justify-content: space-between;
+      align-items: center;
+      flex-wrap: wrap;
+      gap: 8px;
+    }
+
+    .log-controls {
+      display: flex;
+      align-items: center;
+      gap: 12px;
+      font-size: 0.8rem;
+      color: var(--text-muted);
+    }
+
+    .btn {
+      background: #21262d;
+      border: 1px solid var(--card-border);
+      color: var(--text);
+      padding: 4px 10px;
+      border-radius: 6px;
+      font-size: 0.8rem;
+      cursor: pointer;
+    }
+    .btn:hover { background: #30363d; color: var(--text-bright); }
+
+    pre#log-viewer {
+      background: #090d16;
+      border: 1px solid var(--card-border);
+      border-radius: 6px;
+      padding: 12px;
+      font-family: ui-monospace, "SF Mono", Menlo, Consolas, monospace;
+      font-size: 0.8rem;
+      color: #adbac7;
+      height: 280px;
+      overflow-y: auto;
+      white-space: pre-wrap;
+      word-break: break-all;
+      line-height: 1.45;
+    }
+
+    .log-err { color: var(--red-light); font-weight: 600; }
+    .log-warn { color: var(--yellow); }
+    .log-succ { color: var(--green-light); }
+    .log-dim { color: var(--text-muted); }
+  </style>
+</head>
+<body>
+  <div class="container">
+    <!-- Header -->
+    <header>
+      <div class="logo-group">
+        <h1>STONKS BOT</h1>
+        <span id="badge-mode" class="badge badge-paper">PAPER</span>
+      </div>
+      <div class="header-status">
+        <span id="pulse-dot" class="pulse-dot"></span>
+        <span id="status-text">Connected</span>
+        <span style="color: var(--card-border)">•</span>
+        <span id="last-updated">Updating...</span>
+      </div>
+    </header>
+
+    <!-- Error Banner -->
+    <div id="banner-error" class="banner error"></div>
+
+    <!-- Top Metric Cards -->
+    <div class="metrics-grid">
+      <div class="card">
+        <div class="card-title">Portfolio Equity</div>
+        <div id="val-equity" class="card-value">$0.00</div>
+        <div id="val-day-pnl" class="card-sub">$0.00 (0.00%)</div>
+      </div>
+      <div class="card">
+        <div class="card-title">Buying Power & Cash</div>
+        <div id="val-buying-power" class="card-value">$0.00</div>
+        <div id="val-cash" class="card-sub">Cash: $0.00</div>
+      </div>
+      <div class="card">
+        <div class="card-title">Open Positions</div>
+        <div id="val-positions-count" class="card-value">0</div>
+        <div id="val-positions-sub" class="card-sub">No active exposure</div>
+      </div>
+      <div class="card">
+        <div class="card-title">Pending Orders</div>
+        <div id="val-orders-count" class="card-value">0</div>
+        <div id="val-orders-sub" class="card-sub">Bracket limit orders</div>
+      </div>
+    </div>
+
+    <!-- Equity Curve Chart -->
+    <div class="card chart-card">
+      <div class="chart-header">
+        <div class="card-title" style="margin-bottom:0;">Equity Curve</div>
+        <div class="range-selector">
+          <button class="range-btn active" data-hours="24">24H</button>
+          <button class="range-btn" data-hours="168">7D</button>
+          <button class="range-btn" data-hours="720">30D</button>
+        </div>
+      </div>
+      <div class="canvas-wrap" id="canvas-wrap">
+        <canvas id="equity-chart"></canvas>
+        <div id="chart-tooltip" class="chart-tooltip"></div>
+      </div>
+    </div>
+
+    <!-- Positions & Orders -->
+    <div class="tables-grid">
+      <!-- Positions -->
+      <div class="card table-card">
+        <div class="card-title" style="margin-bottom: 12px;">Active Positions</div>
+        <div class="table-wrap">
+          <table id="positions-table">
+            <thead>
+              <tr>
+                <th>Symbol</th>
+                <th>Side</th>
+                <th>Qty</th>
+                <th>Entry</th>
+                <th>Current</th>
+                <th>Value</th>
+                <th>Return</th>
+              </tr>
+            </thead>
+            <tbody id="positions-body">
+              <tr><td colspan="7" class="empty-state">Loading positions...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+
+      <!-- Orders -->
+      <div class="card table-card">
+        <div class="card-title" style="margin-bottom: 12px;">Open Orders</div>
+        <div class="table-wrap">
+          <table id="orders-table">
+            <thead>
+              <tr>
+                <th>Symbol</th>
+                <th>Side</th>
+                <th>Type</th>
+                <th>Class</th>
+                <th>Qty</th>
+                <th>Price / Stop</th>
+                <th>Time</th>
+              </tr>
+            </thead>
+            <tbody id="orders-body">
+              <tr><td colspan="7" class="empty-state">Loading open orders...</td></tr>
+            </tbody>
+          </table>
+        </div>
+      </div>
+    </div>
+
+    <!-- Bot Activity Log -->
+    <div class="card log-card">
+      <div class="log-header">
+        <div class="card-title" style="margin-bottom:0;">Bot Activity (bot.log)</div>
+        <div class="log-controls">
+          <label style="display:flex; align-items:center; gap:6px; cursor:pointer;">
+            <input type="checkbox" id="chk-autoscroll" checked> Autoscroll
+          </label>
+          <button class="btn" id="btn-refresh-log">Refresh</button>
+        </div>
+      </div>
+      <pre id="log-viewer">Waiting for log entries...</pre>
+    </div>
+  </div>
+
+  <script>
+    // State & Config
+    let selectedHours = 24;
+    let historyPoints = [];
+    let autoScroll = true;
+
+    const fmtCurrency = (num) => '$' + Number(num || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const fmtPct = (num) => (Number(num || 0) >= 0 ? '+' : '') + Number(num || 0).toFixed(2) + '%';
+
+    // Elements
+    const badgeMode = document.getElementById('badge-mode');
+    const pulseDot = document.getElementById('pulse-dot');
+    const statusText = document.getElementById('status-text');
+    const lastUpdated = document.getElementById('last-updated');
+    const bannerError = document.getElementById('banner-error');
+
+    const valEquity = document.getElementById('val-equity');
+    const valDayPnl = document.getElementById('val-day-pnl');
+    const valBuyingPower = document.getElementById('val-buying-power');
+    const valCash = document.getElementById('val-cash');
+    const valPositionsCount = document.getElementById('val-positions-count');
+    const valPositionsSub = document.getElementById('val-positions-sub');
+    const valOrdersCount = document.getElementById('val-orders-count');
+    const valOrdersSub = document.getElementById('val-orders-sub');
+
+    const positionsBody = document.getElementById('positions-body');
+    const ordersBody = document.getElementById('orders-body');
+    const logViewer = document.getElementById('log-viewer');
+    const chkAutoscroll = document.getElementById('chk-autoscroll');
+    const btnRefreshLog = document.getElementById('btn-refresh-log');
+
+    chkAutoscroll.addEventListener('change', (e) => { autoScroll = e.target.checked; });
+    btnRefreshLog.addEventListener('click', () => { fetchState(); });
+
+    // Range buttons
+    document.querySelectorAll('.range-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        document.querySelectorAll('.range-btn').forEach(b => b.classList.remove('active'));
+        btn.classList.add('active');
+        selectedHours = parseInt(btn.dataset.hours, 10);
+        fetchHistory();
+      });
+    });
+
+    // Fetch and update state
+    async function fetchState() {
+      try {
+        const res = await fetch('/api/state');
+        if (!res.ok) throw new Error('HTTP ' + res.status);
+        const data = await res.json();
+        updateUI(data);
+      } catch (err) {
+        pulseDot.classList.add('error');
+        statusText.textContent = 'Disconnected';
+        bannerError.textContent = 'Failed to connect to dashboard API: ' + err.message;
+        bannerError.style.display = 'block';
+      }
+    }
+
+    function updateUI(data) {
+      pulseDot.classList.remove('error');
+      statusText.textContent = 'Connected';
+      lastUpdated.textContent = new Date().toLocaleTimeString();
+
+      if (data.error) {
+        bannerError.textContent = data.error;
+        bannerError.style.display = 'block';
+      } else {
+        bannerError.style.display = 'none';
+      }
+
+      const acct = data.account || {};
+      if (acct.paper !== undefined) {
+        badgeMode.textContent = acct.paper ? 'PAPER' : 'LIVE';
+        badgeMode.className = 'badge ' + (acct.paper ? 'badge-paper' : 'badge-live');
+      }
+
+      // Equity & Metrics
+      valEquity.textContent = fmtCurrency(acct.equity);
+      const isPositive = (acct.day_pnl || 0) >= 0;
+      valDayPnl.textContent = `${isPositive ? '+' : ''}${fmtCurrency(acct.day_pnl)} (${fmtPct(acct.day_pnl_pct)})`;
+      valDayPnl.className = 'card-sub ' + (isPositive ? 'positive' : 'negative');
+
+      valBuyingPower.textContent = fmtCurrency(acct.buying_power);
+      valCash.textContent = 'Cash: ' + fmtCurrency(acct.cash);
+
+      // Positions
+      const positions = data.positions || [];
+      valPositionsCount.textContent = positions.length;
+      const longs = positions.filter(p => p.side === 'long').length;
+      const shorts = positions.filter(p => p.side === 'short').length;
+      valPositionsSub.textContent = positions.length === 0 ? 'No active exposure' : `${longs} Long · ${shorts} Short`;
+
+      if (positions.length === 0) {
+        positionsBody.innerHTML = '<tr><td colspan="7" class="empty-state">No open positions</td></tr>';
+      } else {
+        positionsBody.innerHTML = positions.map(p => {
+          const retPositive = (p.unrealized_pl || 0) >= 0;
+          const retClass = retPositive ? 'positive' : 'negative';
+          const sideClass = p.side === 'long' ? 'badge-long' : 'badge-short';
+          return `
+            <tr>
+              <td><strong>${p.symbol}</strong></td>
+              <td><span class="badge ${sideClass}">${p.side.toUpperCase()}</span></td>
+              <td>${p.qty}</td>
+              <td>${fmtCurrency(p.avg_entry_price)}</td>
+              <td>${fmtCurrency(p.current_price)}</td>
+              <td>${fmtCurrency(p.market_value)}</td>
+              <td class="${retClass}"><strong>${retPositive ? '+' : ''}${fmtCurrency(p.unrealized_pl)}</strong> (${fmtPct(p.unrealized_plpc)})</td>
+            </tr>
+          `;
+        }).join('');
+      }
+
+      // Orders
+      const orders = data.orders || [];
+      valOrdersCount.textContent = orders.length;
+      valOrdersSub.textContent = orders.length === 0 ? 'No pending orders' : `${orders.length} active in market`;
+
+      if (orders.length === 0) {
+        ordersBody.innerHTML = '<tr><td colspan="7" class="empty-state">No pending orders</td></tr>';
+      } else {
+        ordersBody.innerHTML = orders.map(o => {
+          const priceDisplay = o.limit_price ? fmtCurrency(o.limit_price) : (o.stop_price ? `Stop: ${fmtCurrency(o.stop_price)}` : (o.trail_percent ? `Trail: ${o.trail_percent}%` : 'Market'));
+          const timeDisplay = o.submitted_at ? new Date(o.submitted_at).toLocaleTimeString() : '-';
+          const sideBadge = o.side === 'buy' ? 'badge-long' : 'badge-short';
+          return `
+            <tr>
+              <td><strong>${o.symbol}</strong></td>
+              <td><span class="badge ${sideBadge}">${o.side.toUpperCase()}</span></td>
+              <td>${o.type}</td>
+              <td><span class="badge badge-order">${o.order_class}</span></td>
+              <td>${o.qty}</td>
+              <td>${priceDisplay}</td>
+              <td style="color:var(--text-muted);">${timeDisplay}</td>
+            </tr>
+          `;
+        }).join('');
+      }
+
+      // Logs
+      const logs = data.logs || [];
+      if (logs.length === 0) {
+        logViewer.textContent = 'No log entries recorded yet.';
+      } else {
+        logViewer.innerHTML = logs.map(line => {
+          const lower = line.toLowerCase();
+          let cls = '';
+          if (lower.includes('error') || lower.includes('failed')) cls = 'log-err';
+          else if (lower.includes('warning') || lower.includes('step')) cls = 'log-warn';
+          else if (lower.includes('order placed') || lower.includes('closed position') || lower.includes('started')) cls = 'log-succ';
+          else if (lower.startsWith('202') && lower.includes('-')) cls = 'log-dim';
+          return cls ? `<span class="${cls}">${escapeHtml(line)}</span>` : escapeHtml(line);
+        }).join('\n');
+
+        if (autoScroll) {
+          logViewer.scrollTop = logViewer.scrollHeight;
+        }
+      }
+    }
+
+    function escapeHtml(text) {
+      const map = { '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;', "'": '&#039;' };
+      return text.replace(/[&<>"']/g, m => map[m]);
+    }
+
+    // Fetch and draw history
+    async function fetchHistory() {
+      try {
+        const res = await fetch('/api/history?hours=' + selectedHours);
+        if (!res.ok) return;
+        historyPoints = await res.json();
+        drawChart();
+      } catch (e) {
+        console.error('History fetch error', e);
+      }
+    }
+
+    // Canvas Chart Implementation
+    const canvas = document.getElementById('equity-chart');
+    const ctx = canvas.getContext('2d');
+    const tooltip = document.getElementById('chart-tooltip');
+    const canvasWrap = document.getElementById('canvas-wrap');
+
+    function resizeCanvas() {
+      const dpr = window.devicePixelRatio || 1;
+      const rect = canvasWrap.getBoundingClientRect();
+      canvas.width = rect.width * dpr;
+      canvas.height = rect.height * dpr;
+      ctx.resetTransform();
+      ctx.scale(dpr, dpr);
+      drawChart();
+    }
+    window.addEventListener('resize', resizeCanvas);
+
+    function drawChart() {
+      const rect = canvasWrap.getBoundingClientRect();
+      const w = rect.width;
+      const h = rect.height;
+      ctx.clearRect(0, 0, w, h);
+
+      if (!historyPoints || historyPoints.length < 2) {
+        ctx.fillStyle = '#8b949e';
+        ctx.font = '13px -apple-system, sans-serif';
+        ctx.textAlign = 'center';
+        ctx.fillText('Collecting equity snapshots...', w / 2, h / 2);
+        return;
+      }
+
+      const padding = { top: 20, right: 20, bottom: 30, left: 60 };
+      const chartW = w - padding.left - padding.right;
+      const chartH = h - padding.top - padding.bottom;
+
+      let minVal = Infinity;
+      let maxVal = -Infinity;
+      for (const p of historyPoints) {
+        if (p.equity < minVal) minVal = p.equity;
+        if (p.equity > maxVal) maxVal = p.equity;
+      }
+
+      if (minVal === maxVal) {
+        minVal *= 0.99;
+        maxVal *= 1.01;
+      } else {
+        const diff = maxVal - minVal;
+        minVal -= diff * 0.05;
+        maxVal += diff * 0.05;
+      }
+
+      const getX = (i) => padding.left + (i / (historyPoints.length - 1)) * chartW;
+      const getY = (val) => padding.top + chartH - ((val - minVal) / (maxVal - minVal)) * chartH;
+
+      // Draw gridlines
+      ctx.strokeStyle = '#21262d';
+      ctx.lineWidth = 1;
+      ctx.fillStyle = '#8b949e';
+      ctx.font = '11px -apple-system, sans-serif';
+      ctx.textAlign = 'right';
+
+      const gridLines = 4;
+      for (let i = 0; i <= gridLines; i++) {
+        const val = minVal + (i / gridLines) * (maxVal - minVal);
+        const y = getY(val);
+        ctx.beginPath();
+        ctx.moveTo(padding.left, y);
+        ctx.lineTo(w - padding.right, y);
+        ctx.stroke();
+        ctx.fillText('$' + Math.round(val).toLocaleString(), padding.left - 8, y + 4);
+      }
+
+      // Fill area under curve
+      const gradient = ctx.createLinearGradient(0, padding.top, 0, padding.top + chartH);
+      gradient.addColorStop(0, 'rgba(88, 166, 255, 0.28)');
+      gradient.addColorStop(1, 'rgba(88, 166, 255, 0.0)');
+
+      ctx.beginPath();
+      ctx.moveTo(getX(0), padding.top + chartH);
+      for (let i = 0; i < historyPoints.length; i++) {
+        ctx.lineTo(getX(i), getY(historyPoints[i].equity));
+      }
+      ctx.lineTo(getX(historyPoints.length - 1), padding.top + chartH);
+      ctx.closePath();
+      ctx.fillStyle = gradient;
+      ctx.fill();
+
+      // Stroke line
+      ctx.beginPath();
+      ctx.moveTo(getX(0), getY(historyPoints[0].equity));
+      for (let i = 1; i < historyPoints.length; i++) {
+        ctx.lineTo(getX(i), getY(historyPoints[i].equity));
+      }
+      ctx.strokeStyle = '#58a6ff';
+      ctx.lineWidth = 2;
+      ctx.stroke();
+
+      // Time axis labels
+      ctx.textAlign = 'center';
+      const firstTs = new Date(historyPoints[0].ts * 1000);
+      const lastTs = new Date(historyPoints[historyPoints.length - 1].ts * 1000);
+      const dateFmt = (d) => selectedHours > 24 ? (d.getMonth() + 1) + '/' + d.getDate() : d.toLocaleTimeString([], { hour: '2-digit', minute: '2-digit' });
+      ctx.fillText(dateFmt(firstTs), padding.left, h - 8);
+      ctx.fillText(dateFmt(lastTs), w - padding.right, h - 8);
+    }
+
+    // Chart hover crosshair
+    canvasWrap.addEventListener('mousemove', (e) => {
+      if (!historyPoints || historyPoints.length < 2) return;
+      const rect = canvasWrap.getBoundingClientRect();
+      const mouseX = e.clientX - rect.left;
+      const paddingLeft = 60;
+      const paddingRight = 20;
+      const chartW = rect.width - paddingLeft - paddingRight;
+
+      if (mouseX < paddingLeft || mouseX > rect.width - paddingRight) {
+        tooltip.style.display = 'none';
+        return;
+      }
+
+      const ratio = (mouseX - paddingLeft) / chartW;
+      const idx = Math.min(historyPoints.length - 1, Math.max(0, Math.round(ratio * (historyPoints.length - 1))));
+      const pt = historyPoints[idx];
+
+      const timeStr = new Date(pt.ts * 1000).toLocaleString([], {
+        month: 'short', day: 'numeric', hour: '2-digit', minute: '2-digit'
+      });
+
+      tooltip.innerHTML = `<strong>${fmtCurrency(pt.equity)}</strong><br><span style="color:var(--text-muted);font-size:0.75rem;">${timeStr}</span>`;
+      tooltip.style.display = 'block';
+
+      const tooltipWidth = 140;
+      let left = mouseX - (tooltipWidth / 2);
+      if (left < 10) left = 10;
+      if (left + tooltipWidth > rect.width - 10) left = rect.width - tooltipWidth - 10;
+      tooltip.style.left = left + 'px';
+      tooltip.style.top = '14px';
+    });
+
+    canvasWrap.addEventListener('mouseleave', () => {
+      tooltip.style.display = 'none';
+    });
+
+    // Startup
+    resizeCanvas();
+    fetchState();
+    fetchHistory();
+    setInterval(fetchState, 10000);
+    setInterval(fetchHistory, 60000);
+  </script>
+</body>
+</html>
