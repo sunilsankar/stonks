@@ -1,36 +1,31 @@
-from alpaca.data.historical import StockHistoricalDataClient
-from alpaca.data.requests import StockLatestTradeRequest
+"""Generate eToro-tradable ARK holdings; eToro API rate limits apply."""
+
+import time
+
 import httpx
 
 from config import config
+from etoro_client import etoro_client
 
-stock_historical_data_client = StockHistoricalDataClient(
-    config.alpaca.api_key, config.alpaca.secret_key
-)
+if etoro_client is None:
+    raise SystemExit("Set ETORO_API_KEY and ETORO_USER_KEY before generating tickers")
 
-tickers = set[str]()
-trading_tickers = set[str]()
-
+symbols = set()
 for fund in config.tickers.ark_funds:
-    response = httpx.get(config.tickers.ark_api_url + fund)
-    data = response.json()
-    for holding in data["holdings"]:
-        ticker: str = holding.get("ticker")
-        if ticker and ticker.isalpha():
-            tickers.add(ticker.upper())
+    response = httpx.get(config.tickers.ark_api_url + fund, timeout=20)
+    response.raise_for_status()
+    symbols.update(
+        str(holding.get("ticker", "")).upper()
+        for holding in response.json()["holdings"]
+        if holding.get("ticker")
+    )
 
-# check if we can trade on alpaca for each ticker
-for ticker in tickers:
-    try:
-        response = stock_historical_data_client.get_stock_latest_trade(
-            StockLatestTradeRequest(symbol_or_symbols=ticker)
-        )
-        if response[ticker]:
-            trading_tickers.add(ticker)
-    except Exception as e:
-        print(f"Error: {e}")
-        continue
+tradable = []
+for symbol in sorted(symbols):
+    instrument = etoro_client.search_instrument(symbol)
+    if instrument and instrument.get("isCurrentlyTradable", False):
+        tradable.append(symbol)
+    time.sleep(0.55)
 
-with open("ark_tickers.txt", "w") as f:
-    for ticker in trading_tickers:
-        f.write(ticker + "\n")
+with open("ark_tickers.txt", "w") as file:
+    file.write("\n".join(tradable) + "\n")

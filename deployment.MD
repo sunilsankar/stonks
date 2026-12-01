@@ -31,9 +31,10 @@ Create `.env` inside the `stonks` folder:
 
 ```bash
 cat > .env <<'EOF'
-ALPACA_API_KEY=your_alpaca_api_key_here
-ALPACA_SECRET_KEY=your_alpaca_secret_key_here
-ALPACA_PAPER=true
+ETORO_API_KEY=your_etoro_public_api_key_here
+ETORO_USER_KEY=your_etoro_demo_user_key_here
+ETORO_DEMO=true
+DISPLAY_CURRENCY=EUR
 EOF
 ```
 
@@ -130,7 +131,7 @@ Then open your browser from any device on your local network:
 
 ## Architecture & Storage Notes
 
-- **Independent Services**: The dashboard does not depend on the bot process being active. It communicates directly with the Alpaca API and reads `bot.log` for recent activity.
+- **Independent Services**: The dashboard does not depend on the bot process being active. It communicates directly with the eToro Public API and reads `bot.log` for recent activity.
 - **SQLite Database**: `stonks.db` captures snapshots of equity, cash, and positions every 60s in SQLite WAL mode.
 - **Log Management**: The bot uses `RotatingFileHandler` (1MB limit × 2 backups) so storage on your SD card or SSD remains bounded.
 - **Port Customization**: To use a port other than 8000, set `PORT=XXXX` in `.env`.

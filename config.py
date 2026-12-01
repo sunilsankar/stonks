@@ -23,12 +23,13 @@ class TickerSource(Enum):
 
 
 @dataclass(frozen=True)
-class AlpacaConfig:
-    """Alpaca API credentials and trading mode."""
+class EtoroConfig:
+    """eToro API credentials and account settings."""
 
     api_key: str
-    secret_key: str
-    paper_trading: bool = True
+    user_key: str
+    demo_mode: bool = True
+    display_currency: str = "EUR"
 
 
 @dataclass(frozen=True)
@@ -141,12 +142,11 @@ class AnalysisConfig:
 class BotConfig:
     """Main configuration container for the trading bot."""
 
-    alpaca: AlpacaConfig
+    etoro: EtoroConfig
     tickers: TickerConfig
     exit: ExitConfig
     entry: EntryConfig
     analysis: AnalysisConfig
-    timezone: str = "US/Eastern"
 
 
 def _parse_bool(value: str | None, default: bool) -> bool:
@@ -172,10 +172,11 @@ def _parse_int(value: str | None, default: int) -> int:
 
 def load_config() -> BotConfig:
     """Load configuration from environment variables with defaults."""
-    alpaca = AlpacaConfig(
-        api_key=os.getenv("ALPACA_API_KEY", ""),
-        secret_key=os.getenv("ALPACA_SECRET_KEY", ""),
-        paper_trading=_parse_bool(os.getenv("ALPACA_PAPER"), True),
+    etoro = EtoroConfig(
+        api_key=os.getenv("ETORO_API_KEY", ""),
+        user_key=os.getenv("ETORO_USER_KEY", ""),
+        demo_mode=_parse_bool(os.getenv("ETORO_DEMO"), True),
+        display_currency=os.getenv("DISPLAY_CURRENCY", "EUR").upper(),
     )
 
     ticker_source_str = os.getenv("TICKER_SOURCE", "file").lower()
@@ -217,7 +218,7 @@ def load_config() -> BotConfig:
     )
 
     return BotConfig(
-        alpaca=alpaca,
+        etoro=etoro,
         tickers=tickers,
         exit=exit_cfg,
         entry=entry,

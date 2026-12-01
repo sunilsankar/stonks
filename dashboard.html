@@ -361,13 +361,13 @@
     <div class="metrics-grid">
       <div class="card">
         <div class="card-title">Portfolio Equity</div>
-        <div id="val-equity" class="card-value">$0.00</div>
-        <div id="val-day-pnl" class="card-sub">$0.00 (0.00%)</div>
+        <div id="val-equity" class="card-value">€0.00</div>
+        <div id="val-day-pnl" class="card-sub">€0.00 (0.00%)</div>
       </div>
       <div class="card">
         <div class="card-title">Buying Power & Cash</div>
-        <div id="val-buying-power" class="card-value">$0.00</div>
-        <div id="val-cash" class="card-sub">Cash: $0.00</div>
+        <div id="val-buying-power" class="card-value">€0.00</div>
+        <div id="val-cash" class="card-sub">Cash: €0.00</div>
       </div>
       <div class="card">
         <div class="card-title">Open Positions</div>
@@ -467,7 +467,8 @@
     let historyPoints = [];
     let autoScroll = true;
 
-    const fmtCurrency = (num) => '$' + Number(num || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const fmtCurrency = (num) => '€' + Number(num || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
+    const fmtPrice = (num) => Number(num || 0).toLocaleString('en-US', { minimumFractionDigits: 2, maximumFractionDigits: 2 });
     const fmtPct = (num) => (Number(num || 0) >= 0 ? '+' : '') + Number(num || 0).toFixed(2) + '%';
 
     // Elements
@@ -566,8 +567,8 @@
               <td><strong>${p.symbol}</strong></td>
               <td><span class="badge ${sideClass}">${p.side.toUpperCase()}</span></td>
               <td>${p.qty}</td>
-              <td>${fmtCurrency(p.avg_entry_price)}</td>
-              <td>${fmtCurrency(p.current_price)}</td>
+              <td>${fmtPrice(p.avg_entry_price)}</td>
+              <td>${fmtPrice(p.current_price)}</td>
               <td>${fmtCurrency(p.market_value)}</td>
               <td class="${retClass}"><strong>${retPositive ? '+' : ''}${fmtCurrency(p.unrealized_pl)}</strong> (${fmtPct(p.unrealized_plpc)})</td>
             </tr>
@@ -584,7 +585,7 @@
         ordersBody.innerHTML = '<tr><td colspan="7" class="empty-state">No pending orders</td></tr>';
       } else {
         ordersBody.innerHTML = orders.map(o => {
-          const priceDisplay = o.limit_price ? fmtCurrency(o.limit_price) : (o.stop_price ? `Stop: ${fmtCurrency(o.stop_price)}` : (o.trail_percent ? `Trail: ${o.trail_percent}%` : 'Market'));
+          const priceDisplay = o.limit_price ? fmtPrice(o.limit_price) : (o.stop_price ? `Stop: ${fmtPrice(o.stop_price)}` : (o.trail_percent ? `Trail: ${o.trail_percent}%` : 'Market'));
           const timeDisplay = o.submitted_at ? new Date(o.submitted_at).toLocaleTimeString() : '-';
           const sideBadge = o.side === 'buy' ? 'badge-long' : 'badge-short';
           return `
@@ -708,7 +709,7 @@
         ctx.moveTo(padding.left, y);
         ctx.lineTo(w - padding.right, y);
         ctx.stroke();
-        ctx.fillText('$' + Math.round(val).toLocaleString(), padding.left - 8, y + 4);
+        ctx.fillText('€' + Math.round(val).toLocaleString(), padding.left - 8, y + 4);
       }
 
       // Fill area under curve

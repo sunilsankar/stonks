@@ -1,217 +1,72 @@
 # Stonks
 
-A Python-based swing trading bot that uses technical analysis to find pullback opportunities in trending stocks and automatically executes trades via the Alpaca API.
+Python swing-trading bot using the eToro Public API for account data and order execution, with Yahoo Finance daily data for screening. Supports instruments available on eToro, including Amsterdam-listed shares when the corresponding `.AS` symbol is available.
 
-> **Disclaimer:** This is a hobby project built for learning and experimentation. It is **not financial advice** and comes with **no guarantees of profit**. Trading involves significant risk of loss. Use at your own risk, and never trade with money you can't afford to lose.
+> **Risk warning:** This is an experimental hobby project, not financial advice. Trading can result in substantial losses. Test in eToro Demo and verify every instrument and order before enabling a real account.
 
-## What It Does
+## Strategy
 
-The bot runs continuously during market hours, executing a simple but disciplined swing trading strategy:
+- Longs: price above the 200-day SMA and within the configured pullback range of the 50-day SMA.
+- Shorts: the inverse setup, if eToro allows shorting the instrument.
+- Volume confirmation, stop loss near the 50-day SMA, and a configurable risk/reward target.
+- Position risk is calculated in the API's USD trading currency, including the instrument's USD conversion rate. Dashboard account figures use the configured display currency (EUR by default).
+- The default risk budget is 0.5% of account equity per trade.
 
-1. **Finds pullback opportunities** - Scans your watchlist for stocks in an uptrend (above 200 SMA) that have pulled back to their 50 SMA support
-2. **Calculates position sizes** - Uses the 0.5% risk rule to determine how many shares to buy based on your account size
-3. **Places bracket orders** - Automatically sets entry, stop-loss, and take-profit levels
-4. **Manages exits** - Closes positions based on configurable rules (time-based or trend-based)
+The strategy has not been backtested for eToro execution, fees, or Amsterdam listings. eToro instrument eligibility, spreads, trading hours, and stop behavior vary; the bot skips instruments it cannot resolve or trade.
 
-## The Strategy
+## Setup
 
-```
-Entry Criteria:
-├── Price > 200 SMA (confirms uptrend)
-├── Price within 0-3% of 50 SMA (pullback zone)
-└── Minimum 2:1 risk/reward ratio
-
-Risk Management:
-├── Stop Loss: 2% below 50 SMA
-├── Take Profit: 2.5x risk
-└── Position Size: 0.5% account risk per trade
-
-Exit Rules (configurable):
-├── Calendar-based: Close after N days (default: 14)
-├── Trend-based: Close when price drops below X-day EMA
-└── Trailing stop: Activate when position gains X%, then trail by Y%
-```
-
-## Quick Start
-
-### Prerequisites
-
-- Python 3.14+
-- [uv](https://github.com/astral-sh/uv) package manager
-- [Alpaca](https://alpaca.markets/) trading account (paper or live)
-
-### Installation
+Requires Python 3.13+ and `uv`.
 
 ```bash
-git clone https://github.com/chand1012/stonks.git
-cd stonks
 uv sync
 ```
 
-### Configuration
+Create `.env` with an eToro Public API key and a user key from eToro API Key Management. Demo mode is on by default:
 
-Create a `.env` file:
-
-```bash
-# Alpaca API credentials
-ALPACA_API_KEY=your_api_key
-ALPACA_SECRET_KEY=your_secret_key
-ALPACA_PAPER=true  # Set to false for live trading
-
-# Ticker list to scan
+```dotenv
+ETORO_API_KEY=your_public_api_key
+ETORO_USER_KEY=your_demo_user_key
+ETORO_DEMO=true
+DISPLAY_CURRENCY=EUR
 TICKER_FILE=tickers.txt
-
-# Exit mode configuration (optional)
-EMA_EXIT=false     # Enable EMA-based exits
-EMA_PERIOD=10      # EMA period for trend stops
-MAX_DAYS=14        # Close positions after N days (0 to disable)
-
-# Trailing stop configuration (optional)
-TRAILING_STOP=false              # Enable trailing stop mode
-TRAILING_STOP_ACTIVATION=5.0     # Activate trailing stop at +X% gain
-TRAILING_STOP_TRAIL=2.0          # Trail by X% below peak price
 ```
 
-### Create Your Watchlist
+Use the Demo user key for testing. Set `ETORO_DEMO=false` only when intentionally connecting the real account.
 
-Add tickers to `tickers.txt` (one per line):
-
-```
-AAPL
-MSFT
-GOOGL
-NVDA
-AMZN
-```
-
-Or generate a watchlist from ARK ETF holdings:
+## Run
 
 ```bash
-uv run python gen_tickers.py
-```
+# Dry scan only; no orders
+uv run python main.py --scan
 
-### Run the Bot
+# One trading cycle
+uv run python main.py --now
 
-```bash
-# Default mode (14-day calendar exit)
+# Scheduled weekday cycles across European and US sessions
 uv run python main.py
 
-# Enable trend-based stops (exit when price < 10-day EMA)
-uv run python main.py --ema_exit
-
-# Enable trailing stop (activate at +5% gain, trail by 2%)
-uv run python main.py --trailing_stop
-
-# Custom trailing stop settings
-uv run python main.py --trailing_stop --trailing_stop_activation=10 --trailing_stop_trail=3
-
-# Combine multiple exit modes
-uv run python main.py --ema_exit --max_days=14 --trailing_stop
-
-# Full custom configuration
-uv run python main.py --ema_exit --ema_period=21 --max_days=7 --trailing_stop --trailing_stop_activation=8 --trailing_stop_trail=2.5
+# Monitoring dashboard
+uv run python dashboard.py
 ```
 
-The bot will:
-- Wait for market open
-- Run 3 trading cycles per day (open, midday, 30min before close)
-- Automatically handle entries, exits, and position management
+The bot sends market-if-touched (MIT) entry orders with stop-loss and take-profit attached. eToro processes orders asynchronously; API acceptance is not a fill guarantee. The scheduler uses Amsterdam local time and instrument eligibility is checked before entry. eToro does not provide an exchange calendar through this API, so holidays and session boundaries are ultimately enforced by eToro.
 
-## Docker
+## Watchlist
+
+`tickers.txt` accepts Yahoo Finance symbols, one per line. Dutch listings use `.AS` (for example `ASML.AS`, `INGA.AS`, `ADYEN.AS`). Availability on Yahoo Finance does not guarantee that eToro offers that exact instrument; each symbol is resolved against eToro at scan time.
+
+`uv run python gen_tickers.py` builds an ARK holdings list of symbols eToro reports as tradable. It uses rate-limited per-symbol API lookups and is separate from the hand-maintained watchlist.
+
+## Configuration
+
+Strategy defaults and environment-variable overrides are in `config.py`. Credentials are never stored in the repository. Useful settings include `EMA_EXIT`, `EMA_PERIOD`, `MAX_DAYS`, `TRAILING_STOP`, `TRAILING_STOP_ACTIVATION`, `TRAILING_STOP_TRAIL`, `BASE_RISK_PERCENT`, and `RISK_REWARD_RATIO`.
+
+## Checks
 
 ```bash
-# Build
-docker build -t stonks .
-
-# Run with environment variables
-docker run -d \
-  -e ALPACA_API_KEY=your_key \
-  -e ALPACA_SECRET_KEY=your_secret \
-  -e ALPACA_PAPER=true \
-  -e EMA_EXIT=true \
-  stonks
-```
-
-## Project Structure
-
-```
-stonks/
-├── main.py           # Bot orchestration, order execution, position management
-├── screener.py       # Stock analysis, strategy logic, technical indicators
-├── gen_tickers.py    # Generate watchlist from ARK ETF holdings
-├── clean_tickers.py  # Validate ticker symbols
-├── tickers.txt       # Your watchlist
-└── .env              # Configuration (not committed)
-```
-
-## CLI Reference
-
-| Flag | Environment Variable | Default | Description |
-|------|---------------------|---------|-------------|
-| `--ema_exit` | `EMA_EXIT` | `false` | Enable EMA-based exit |
-| `--ema_period` | `EMA_PERIOD` | `10` | EMA period for trend stops |
-| `--max_days` | `MAX_DAYS` | `14` | Calendar exit after N days (0 to disable) |
-| `--trailing_stop` | `TRAILING_STOP` | `false` | Enable trailing stop mode |
-| `--trailing_stop_activation` | `TRAILING_STOP_ACTIVATION` | `5.0` | Gain % to activate trailing stop |
-| `--trailing_stop_trail` | `TRAILING_STOP_TRAIL` | `2.0` | Trailing stop percentage |
-
-## How the Exit Modes Work
-
-### Calendar-Based Exit (Default)
-
-Closes positions after a set number of days regardless of price action. Simple and predictable.
-
-### Trend-Based Exit (EMA Stop)
-
-Holds positions as long as price stays above the N-day EMA. This lets winners run during strong trends while cutting losers early if momentum fades.
-
-**Example:** With a 10-day EMA stop:
-
-- Stock goes parabolic for 20 days? You stay in the whole ride.
-- Stock stalls and drops below EMA on day 6? You exit early and preserve capital.
-
-### Trailing Stop Loss
-
-Activates a trailing stop after a position reaches a specified gain threshold. This locks in profits while giving winners room to run.
-
-**How it works:**
-
-1. **Entry**: Position opens with a standard bracket order (fixed stop-loss at -2% below 50 SMA, take-profit at 2.5x risk)
-2. **Monitoring**: Bot checks positions during each trading cycle (3x per day)
-3. **Activation**: When a position gains ≥ activation threshold (default: 5%), the bot:
-   - Cancels the existing bracket orders
-   - Replaces them with a trailing stop order
-4. **Trailing**: The stop price automatically adjusts upward as the stock price rises, staying X% (default: 2%) below the peak price
-5. **Exit**: Position closes automatically if price drops X% from its highest point
-
-**Example:** With 5% activation threshold and 2% trail:
-
-- Entry at $100 (with initial bracket: stop at $98, target at $105)
-- Initial setup: 2.5x risk/reward ratio (risk $2, target $5 gain)
-- Stock rises to $105 → Trailing stop ACTIVATES at $102.90 (2% below $105)
-- Stock continues to $110 → Stop adjusts to $107.80 (2% below $110)
-- Stock pulls back to $107.75 → Position closes, locking in ~7.75% gain
-- **Benefit**: Without trailing stop, position would have closed at take-profit target of $105 (+5%)
-
-This mode is ideal for momentum trades where you want to capture extended moves beyond your initial target while protecting gains.
-
-## Development
-
-```bash
-# Lint
 uv run ruff check .
-
-# Format
-uv run ruff format .
-
-# Type check
+uv run ruff format --check .
 uv run ty check
+uv run pytest
 ```
-
-## License
-
-The Unlicense. See [LICENSE](LICENSE) for details.
-
----
-
-**Remember:** Past performance doesn't guarantee future results. This bot will lose money sometimes—that's part of trading. The goal is to have a positive edge over many trades, not to win every time. Start with paper trading, understand the strategy, and only use real money if you're comfortable with the risks.

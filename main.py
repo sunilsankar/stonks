@@ -1,30 +1,17 @@
+"""eToro-backed swing trading bot."""
+
 import logging
 from logging.handlers import RotatingFileHandler
 import time
 from datetime import datetime, timedelta
 from typing import Literal
+from zoneinfo import ZoneInfo
 
-import pytz
+from pydantic import BaseModel, ConfigDict, Field
 from rich.console import Console
-from alpaca.trading.client import TradingClient
-from alpaca.trading.requests import (
-    LimitOrderRequest,
-    StopLossRequest,
-    TakeProfitRequest,
-    TrailingStopOrderRequest,
-    GetOrdersRequest,
-    GetCalendarRequest,
-)
-from alpaca.trading.enums import (
-    OrderSide,
-    OrderClass,
-    TimeInForce,
-    QueryOrderStatus,
-    OrderType,
-)
-from pydantic import BaseModel, Field, ConfigDict
 
 from config import config
+from etoro_client import etoro_client
 from screener import analyze_stock, get_current_price_and_ema, get_market_regime
 
 
@@ -32,30 +19,27 @@ class TradeIdea(BaseModel):
     model_config = ConfigDict(populate_by_name=True)
 
     ticker: str
-    side: Literal["buy", "sell"] = "buy"  # "buy" for long, "sell" for short
-    action: Literal["BUY (Limit)", "SELL SHORT (Limit)"] = "BUY (Limit)"
+    instrument_id: int
+    side: Literal["buy", "sell"] = "buy"
+    action: Literal["BUY (MIT)", "SELL SHORT (MIT)"] = "BUY (MIT)"
     quantity: float = Field(..., gt=0)
-
     entry_price: float
     stop_loss: float
     target_price: float
-
     potential_gain_percent: float
     potential_profit: float
     risk_reward_ratio: float
-
-    total_capital: float = Field(..., alias="total_capital")
+    total_capital: float
     capital_percent_of_account: float
-
     max_loss: float
     sma_50: float
     sma_200: float
+    fx_rate: float = 1.0
 
     def to_dict(self):
         return self.model_dump()
 
 
-# shortcut: plain-text TeeConsole wrapper instead of full logging framework migration, upgrade when structured log sinks needed
 class TeeConsole:
     """Tees Rich console output to terminal and a rotating plain-text log file."""
 
@@ -70,9 +54,7 @@ class TeeConsole:
         self._handler = RotatingFileHandler(
             log_path, maxBytes=max_bytes, backupCount=backup_count, encoding="utf-8"
         )
-        self._handler.setFormatter(
-            logging.Formatter("%(asctime)s %(message)s", datefmt="%Y-%m-%d %H:%M:%S")
-        )
+        self._handler.setFormatter(logging.Formatter("%(asctime)s %(message)s"))
 
     def print(self, *args, **kwargs):
         self._term.print(*args, **kwargs)
@@ -80,385 +62,256 @@ class TeeConsole:
             self._file_console.print(*args, **kwargs)
         text = capture.get().rstrip()
         if text:
-            record = logging.LogRecord("bot", logging.INFO, "", 0, text, (), None)
-            self._handler.emit(record)
+            self._handler.emit(
+                logging.LogRecord("bot", logging.INFO, "", 0, text, (), None)
+            )
 
     def __getattr__(self, name):
         return getattr(self._term, name)
 
 
 console = TeeConsole()
-# In non-configured mode, instantiate client with dummy credentials so methods are typed
-trading_client = TradingClient(
-    config.alpaca.api_key or "DUMMY",
-    config.alpaca.secret_key or "DUMMY",
-    paper=config.alpaca.paper_trading,
-)
-has_valid_credentials = bool(config.alpaca.api_key and config.alpaca.secret_key)
+has_valid_credentials = etoro_client is not None
+AMSTERDAM = ZoneInfo("Europe/Amsterdam")
 
-EASTERN = pytz.timezone(config.timezone)
+
+def _portfolio() -> dict:
+    if etoro_client is None:
+        raise RuntimeError("eToro credentials are not configured")
+    data = etoro_client.get_pnl()
+    return data.get("clientPortfolio", data)
+
+
+def _field(obj: dict, *names, default=None):
+    return next((obj[name] for name in names if obj.get(name) is not None), default)
+
+
+def _positions() -> list[dict]:
+    assert etoro_client is not None
+    positions = _portfolio().get("positions", [])
+    if not positions:
+        return positions
+    ids = [_instrument_id(p) for p in positions]
+    metadata = {
+        int(_field(item, "instrumentId", "instrumentID")): item
+        for item in etoro_client.get_instruments_by_ids(ids)
+    }
+    rates = etoro_client.get_rates(ids)
+    for position in positions:
+        instrument_id = _instrument_id(position)
+        instrument = metadata.get(instrument_id, {})
+        rate = rates.get(instrument_id, {})
+        position["internalSymbolFull"] = _field(
+            instrument, "symbol", "internalSymbolFull", default=_symbol(position)
+        )
+        position["currentRate"] = _field(
+            rate, "lastExecution", "bid", "ask", default=position.get("openRate", 0)
+        )
+    return positions
+
+
+def _instrument_id(position: dict) -> int:
+    return int(_field(position, "instrumentId", "instrumentID"))
+
+
+def _position_id(position: dict) -> int:
+    return int(_field(position, "positionId", "positionID"))
+
+
+def _symbol(position: dict) -> str:
+    return str(
+        _field(
+            position, "internalSymbolFull", "symbol", default=_instrument_id(position)
+        )
+    )
+
+
+def _available_cash_usd(portfolio: dict) -> float:
+    credit = float(portfolio.get("credit", 0))
+    reserved = sum(
+        float(order.get("amount", 0) or 0)
+        for order in portfolio.get("ordersForOpen", [])
+        if int(order.get("mirrorID", 0) or 0) == 0
+    )
+    reserved += sum(
+        float(order.get("amount", 0) or 0) for order in portfolio.get("orders", [])
+    )
+    return max(0.0, credit - reserved)
+
+
+def _equity_usd(portfolio: dict) -> float:
+    balance_data = etoro_client.get_balance("USD") if etoro_client else {}
+    balance = balance_data.get("balance", balance_data)
+    details = balance.get("equityDetails", {}) if isinstance(balance, dict) else {}
+    available = details.get("available")
+    invested = details.get("totalUsedMargin")
+    if available is not None and invested is not None:
+        return (
+            float(available)
+            + float(invested)
+            + float(portfolio.get("unrealizedPnL", 0) or 0)
+        )
+    return (
+        float(portfolio.get("credit", 0) or 0)
+        + sum(
+            float(position.get("amount", 0) or 0)
+            for position in portfolio.get("positions", [])
+        )
+        + float(portfolio.get("unrealizedPnL", 0) or 0)
+    )
 
 
 def filter_results(
     results: list[TradeIdea], available_capital: float
 ) -> list[TradeIdea]:
-    """
-    Filters trade ideas by highest potential gain until capital is exhausted.
-    Results should already be sorted by potential_gain_percent descending.
-    """
     filtered = []
-    remaining_capital = available_capital
-
+    remaining = available_capital
     for trade in results:
-        if trade.total_capital <= remaining_capital:
+        if trade.total_capital <= remaining:
             filtered.append(trade)
-            remaining_capital -= trade.total_capital
-
+            remaining -= trade.total_capital
     return filtered
 
 
 def analyze(ticker_file: str) -> list[TradeIdea]:
-    """Analyze tickers from file and return sorted trade ideas (both long and short)."""
-    with open(ticker_file, "r") as f:
+    """Analyze the watchlist; eToro accepts fractional units for many instruments."""
+    with open(ticker_file) as f:
         tickers = [line.strip() for line in f if line.strip()]
+    if etoro_client is None:
+        raise RuntimeError("eToro credentials are not configured")
 
-    console.print(f"[bold green]Analyzing {len(tickers)} tickers[/bold green]")
-
-    account = trading_client.get_account()
-    account_value = float(account.buying_power)  # ty:ignore[possibly-missing-attribute, invalid-argument-type]
-
-    # Check market regime and adjust position sizing
-    # Longs get full size in bull markets, shorts get full size in bear markets
+    portfolio = _portfolio()
+    equity = _equity_usd(portfolio)
     is_bullish = get_market_regime()
-    if is_bullish:
-        long_risk_multiplier = config.analysis.bull_long_multiplier
-        short_risk_multiplier = config.analysis.bull_short_multiplier
-        console.print(
-            "[dim]Market regime: Bullish (SPY > 200 SMA) - Full size longs, 50% shorts[/dim]"
-        )
-    else:
-        long_risk_multiplier = config.analysis.bear_long_multiplier
-        short_risk_multiplier = config.analysis.bear_short_multiplier
-        console.print(
-            "[yellow]Market regime: Bearish (SPY < 200 SMA) - 50% longs, full size shorts[/yellow]"
-        )
-
+    long_multiplier = (
+        config.analysis.bull_long_multiplier
+        if is_bullish
+        else config.analysis.bear_long_multiplier
+    )
+    short_multiplier = (
+        config.analysis.bull_short_multiplier
+        if is_bullish
+        else config.analysis.bear_short_multiplier
+    )
+    instruments = etoro_client.get_instruments(tickers)
+    by_symbol = {
+        str(_field(item, "symbol", "internalSymbolFull", default="")).upper(): item
+        for item in instruments
+    }
+    ids = [int(_field(item, "instrumentId", "instrumentID")) for item in instruments]
+    rates = etoro_client.get_rates(ids)
+    eligibilities = etoro_client.get_eligibility(ids)
     results = []
     for ticker in tickers:
+        instrument = by_symbol.get(ticker.upper())
+        if instrument is None and ticker.upper().endswith(".AS"):
+            # eToro may list Euronext shares without the exchange suffix
+            instrument = by_symbol.get(ticker.upper().removesuffix(".AS"))
+        if not instrument or not instrument.get("isCurrentlyTradable", True):
+            continue
+        instrument_id = int(_field(instrument, "instrumentId", "instrumentID"))
+        rate = rates.get(instrument_id)
+        if not rate:
+            continue
+        fx = float(
+            _field(rate, "conversionRateAsk", "conversionRateBid", default=1) or 1
+        )
+        eligibility = eligibilities.get(instrument_id, {})
+        if not eligibility.get("allowOpenPosition", False):
+            continue
         result = analyze_stock(
-            ticker, account_value, console, long_risk_multiplier, short_risk_multiplier
+            ticker,
+            equity,
+            console,
+            long_multiplier,
+            short_multiplier,
+            usd_per_local=fx,
         )
         if result:
+            result["instrument_id"] = instrument_id
+            result["fx_rate"] = fx
             results.append(TradeIdea(**result))
-
-    # Sort results by potential gain percent (descending)
-    results.sort(key=lambda x: x.potential_gain_percent, reverse=True)
-
-    return results
-
-
-def get_market_schedule(date: datetime) -> tuple[datetime, datetime] | None:
-    """
-    Returns (open_time, close_time) for a date, or None if market closed.
-    """
-    try:
-        calendar = trading_client.get_calendar(
-            GetCalendarRequest(start=date.date(), end=date.date())
-        )
-        if not calendar:
-            return None
-
-        day = calendar[0]
-        # day.open and day.close are already timezone-aware datetime objects
-        open_dt = day.open.astimezone(EASTERN)
-        close_dt = day.close.astimezone(EASTERN)
-
-        return (open_dt, close_dt)
-    except Exception as e:
-        console.print(f"[red]Error getting market schedule: {e}[/red]")
-        return None
-
-
-def calculate_run_times(open_time: datetime, close_time: datetime) -> list[datetime]:
-    """Returns 3 run times: market open, midday, 30min before close."""
-    duration = close_time - open_time
-    midday = open_time + duration / 2
-    before_close = close_time - timedelta(minutes=30)
-    return [open_time, midday, before_close]
+    return sorted(results, key=lambda idea: idea.potential_gain_percent, reverse=True)
 
 
 def get_available_capital() -> float:
-    """Get buying power from account."""
-    account = trading_client.get_account()
-    return float(account.buying_power)  # ty:ignore[possibly-missing-attribute, invalid-argument-type]
+    """Return free eToro trading credit in USD (the API's order currency)."""
+    return _available_cash_usd(_portfolio())
 
 
-def get_position_entry_date(symbol: str) -> datetime | None:
-    """
-    Get the entry date for a position by looking at filled orders.
-    Returns the earliest fill date for this symbol.
-    Works for both long (BUY) and short (SELL) positions.
-    """
-    try:
-        orders = trading_client.get_orders(
-            GetOrdersRequest(
-                status=QueryOrderStatus.CLOSED,
-                symbols=[symbol],
-                limit=100,
-            )
-        )
-
-        # Find the earliest filled order that opened a position
-        # For longs: BUY opens, for shorts: SELL opens
-        # We look for both since we don't know position direction here
-        opening_orders = [
-            o
-            for o in orders
-            if o.filled_at is not None  # ty:ignore[possibly-missing-attribute]
-        ]
-
-        if not opening_orders:
-            return None
-
-        # Sort by filled_at and get the earliest
-        opening_orders.sort(key=lambda o: o.filled_at)
-        return opening_orders[0].filled_at
-
-    except Exception as e:
-        console.print(f"[red]Error getting entry date for {symbol}: {e}[/red]")
-        return None
-
-
-def get_positions_older_than(days: int) -> list:
-    """Get positions held longer than specified days."""
-    positions = trading_client.get_all_positions()
-    cutoff = datetime.now(pytz.UTC) - timedelta(days=days)  # ty:ignore[invalid-argument-type]
-    old_positions = []
-
-    for pos in positions:
-        entry_date = get_position_entry_date(pos.symbol)  # ty:ignore[possibly-missing-attribute]
-        if entry_date and entry_date < cutoff:
-            old_positions.append(pos)
-
-    return old_positions
-
-
-def get_positions_for_ema_exit(ema_period: int) -> list[tuple[str, float, float, str]]:
-    """
-    Get positions where EMA exit is triggered.
-    - Long positions: exit when price < EMA (trend turning bearish)
-    - Short positions: exit when price > EMA (trend turning bullish)
-
-    Args:
-        ema_period: EMA period to check against
-
-    Returns:
-        List of tuples: (symbol, current_price, ema_value, side)
-    """
-    positions = trading_client.get_all_positions()
-    failing_positions = []
-
-    for pos in positions:
-        symbol = pos.symbol  # ty:ignore[possibly-missing-attribute]
-        qty = float(pos.qty)  # ty:ignore[possibly-missing-attribute, invalid-argument-type]
-
-        # Determine position side: positive qty = long, negative qty = short
-        is_long = qty > 0
-
+def get_positions_for_ema_exit(ema_period: int) -> list[tuple[dict, float, float, str]]:
+    failing = []
+    for position in _positions():
+        symbol = _symbol(position)
         result = get_current_price_and_ema(symbol, ema_period)
-
         if result is None:
-            # Skip if we can't fetch data (don't close on data errors)
-            console.print(
-                f"[yellow]Warning: Could not fetch EMA data for {symbol}[/yellow]"
-            )
             continue
-
-        current_price, ema_value = result
-
-        # Long: exit when price drops below EMA
-        # Short: exit when price rises above EMA
-        if is_long and current_price < ema_value:
-            failing_positions.append((symbol, current_price, ema_value, "long"))
-        elif not is_long and current_price > ema_value:
-            failing_positions.append((symbol, current_price, ema_value, "short"))
-
-    return failing_positions
+        price, ema = result
+        is_long = bool(position.get("isBuy"))
+        if (is_long and price < ema) or (not is_long and price > ema):
+            failing.append((position, price, ema, "long" if is_long else "short"))
+    return failing
 
 
 def get_positions_for_trailing_stop(
-    long_activation_percent: float,
-    short_activation_percent: float,
-) -> list[tuple[str, float, float, float, str]]:
-    """
-    Get positions that have gained enough to activate trailing stop.
-    Uses different thresholds for longs vs shorts (shorts need faster exits).
-
-    Long gain: (current_price - entry_price) / entry_price
-    Short gain: (entry_price - current_price) / entry_price
-
-    Args:
-        long_activation_percent: Minimum gain % for longs to activate trailing stop
-        short_activation_percent: Minimum gain % for shorts (typically lower)
-
-    Returns:
-        List of tuples: (symbol, entry_price, current_price, gain_percent, side)
-    """
-    positions = trading_client.get_all_positions()
-    eligible_positions = []
-
-    for pos in positions:
-        symbol = pos.symbol  # ty:ignore[possibly-missing-attribute]
-        qty = float(pos.qty)  # ty:ignore[possibly-missing-attribute, invalid-argument-type]
-
-        # Determine position side: positive qty = long, negative qty = short
-        is_long = qty > 0
-        side = "long" if is_long else "short"
-
-        # Get entry price (average price paid)
-        entry_price = float(pos.avg_entry_price)  # ty:ignore[possibly-missing-attribute, invalid-argument-type]
-        current_price = float(pos.current_price)  # ty:ignore[possibly-missing-attribute, invalid-argument-type]
-
-        # Calculate unrealized gain percentage based on position direction
-        if is_long:
-            gain_percent = ((current_price - entry_price) / entry_price) * 100
-            activation_threshold = long_activation_percent
-        else:
-            gain_percent = ((entry_price - current_price) / entry_price) * 100
-            activation_threshold = short_activation_percent
-
-        if gain_percent >= activation_threshold:
-            eligible_positions.append(
-                (symbol, entry_price, current_price, gain_percent, side)
+    long_activation: float, short_activation: float
+) -> list[tuple]:
+    eligible = []
+    for position in _positions():
+        entry = float(_field(position, "openRate", default=0) or 0)
+        rate = float(_field(position, "currentRate", default=entry) or entry)
+        if entry <= 0:
+            continue
+        is_long = bool(position.get("isBuy"))
+        gain = ((rate - entry) if is_long else (entry - rate)) / entry * 100
+        activation = long_activation if is_long else short_activation
+        if gain >= activation and not position.get("isTslEnabled", False):
+            eligible.append(
+                (position, entry, rate, gain, "long" if is_long else "short")
             )
+    return eligible
 
-    return eligible_positions
 
-
-def activate_trailing_stop(symbol: str, trail_percent: float) -> bool:
-    """
-    Replace existing bracket orders with trailing stop for a position.
-    Works for both long and short positions.
-
-    Args:
-        symbol: Stock symbol
-        trail_percent: Trailing stop percentage (e.g., 2.0 for 2%)
-
-    Returns:
-        True if trailing stop was activated successfully
-    """
+def close_position(position: dict) -> bool:
+    if etoro_client is None:
+        return False
     try:
-        # Get position quantity (convert from Alpaca's type to int)
-        position = trading_client.get_open_position(symbol)
-        qty = float(position.qty)  # ty:ignore[possibly-missing-attribute, invalid-argument-type]
-
-        # Determine position side and order side for closing
-        # Long (qty > 0): SELL to close
-        # Short (qty < 0): BUY to close
-        if qty > 0:
-            close_side = OrderSide.SELL
-            position_type = "LONG"
-            abs_qty = int(qty)
-        elif qty < 0:
-            close_side = OrderSide.BUY
-            position_type = "SHORT"
-            abs_qty = int(abs(qty))
-        else:
-            console.print(f"[red]Invalid position quantity for {symbol}: {qty}[/red]")
-            return False
-
-        # Cancel all existing orders for this symbol (stop loss, take profit, etc.)
-        orders = trading_client.get_orders(
-            GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol])
-        )
-        for order in orders:
-            try:
-                trading_client.cancel_order_by_id(order.id)  # ty:ignore[possibly-missing-attribute]
-                console.print(
-                    f"[yellow]Cancelled order {order.id} for {symbol}[/yellow]"  # ty:ignore[possibly-missing-attribute]
-                )
-            except Exception as e:
-                console.print(
-                    f"[yellow]Failed to cancel order {order.id}: {e}[/yellow]"
-                )  # ty:ignore[possibly-missing-attribute]
-
-        # Place trailing stop order
-        # Note: trail_percent expects percentage as decimal (e.g., 2.0 for 2%, not 0.02)
-        trailing_stop_order = trading_client.submit_order(
-            TrailingStopOrderRequest(
-                symbol=symbol,
-                qty=abs_qty,
-                side=close_side,
-                trail_percent=trail_percent,
-                time_in_force=TimeInForce.GTC,
-            )
-        )
-
-        console.print(
-            f"[green]Trailing stop activated for {position_type} {symbol}: "
-            f"Order {trailing_stop_order.id}, {abs_qty} shares, {trail_percent}% trail[/green]"  # ty:ignore[possibly-missing-attribute]
-        )
+        etoro_client.close_position(_position_id(position), _instrument_id(position))
+        console.print(f"[green]Close submitted for {_symbol(position)}[/green]")
         return True
-
     except Exception as e:
-        console.print(f"[red]Failed to activate trailing stop for {symbol}: {e}[/red]")
+        console.print(f"[red]Failed to close {_symbol(position)}: {e}[/red]")
         return False
 
 
-def close_position_with_cancel(symbol: str):
-    """Cancel all orders for symbol and close position."""
-    try:
-        # Cancel open orders for this symbol
-        orders = trading_client.get_orders(
-            GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol])
-        )
-        for order in orders:
-            try:
-                trading_client.cancel_order_by_id(order.id)  # ty:ignore[possibly-missing-attribute]
-                console.print(
-                    f"[yellow]Cancelled order {order.id} for {symbol}[/yellow]"  # ty:ignore[possibly-missing-attribute]
-                )
-            except Exception as e:
-                console.print(f"[red]Failed to cancel order {order.id}: {e}[/red]")  # ty:ignore[possibly-missing-attribute]
-
-        # Close the position
-        trading_client.close_position(symbol)
-        console.print(f"[green]Closed position for {symbol}[/green]")
-
-    except Exception as e:
-        console.print(f"[red]Failed to close position for {symbol}: {e}[/red]")
-
-
 def place_bracket_order(trade: TradeIdea) -> bool:
-    """Place a bracket order with stop loss and take profit (works for both long and short)."""
+    """Submit an eToro MIT entry with position-attached stop and target."""
     try:
-        # Determine order side based on trade direction
-        if trade.side == "buy":
-            order_side = OrderSide.BUY
-            direction_label = "LONG"
-        else:
-            order_side = OrderSide.SELL
-            direction_label = "SHORT"
-
-        order = trading_client.submit_order(
-            LimitOrderRequest(
-                symbol=trade.ticker,
-                qty=int(trade.quantity),
-                side=order_side,
-                limit_price=round(trade.entry_price, 2),
-                time_in_force=TimeInForce.GTC,
-                order_class=OrderClass.BRACKET,
-                stop_loss=StopLossRequest(stop_price=round(trade.stop_loss, 2)),
-                take_profit=TakeProfitRequest(limit_price=round(trade.target_price, 2)),
-            )
+        if etoro_client is None:
+            return False
+        eligibility = etoro_client.get_eligibility([trade.instrument_id]).get(
+            trade.instrument_id, {}
         )
+        if not eligibility.get("allowOpenPosition") or not eligibility.get(
+            "allowMitOrders"
+        ):
+            console.print(
+                f"[yellow]Skipping {trade.ticker}: MIT entry not eligible[/yellow]"
+            )
+            return False
+        payload = {
+            "instrumentId": trade.instrument_id,
+            "transaction": "buy" if trade.side == "buy" else "sellShort",
+            "orderType": "mit",
+            "triggerRate": trade.entry_price,
+            "units": trade.quantity,
+            "stopLossRate": trade.stop_loss,
+            "takeProfitRate": trade.target_price,
+        }
+        response = etoro_client.place_order(payload)
         console.print(
-            f"[green]{direction_label} order placed for {trade.ticker}: {order.id}[/green]"
-        )  # ty:ignore[possibly-missing-attribute]
-        console.print(
-            f"  Entry: ${trade.entry_price:.2f}, "
-            f"Stop: ${trade.stop_loss:.2f}, "
-            f"Target: ${trade.target_price:.2f}"
+            f"[green]{trade.action} submitted for {trade.ticker}: "
+            f"{response.get('orderId', response.get('referenceId', 'accepted'))}[/green]"
         )
         return True
     except Exception as e:
@@ -467,306 +320,143 @@ def place_bracket_order(trade: TradeIdea) -> bool:
 
 
 def run_trading_cycle():
-    """Execute one trading cycle with configurable exit modes."""
-    exit_cfg = config.exit
-
-    now = datetime.now(EASTERN)
-    console.print(f"\n[bold blue]{'=' * 50}[/bold blue]")
-    console.print(
-        f"[bold blue]Starting trading cycle at {now.strftime('%Y-%m-%d %H:%M:%S %Z')}[/bold blue]"
-    )
-    console.print(f"[bold blue]{'=' * 50}[/bold blue]\n")
-
-    # Step 1: Check exit conditions
-    positions_to_close: set[str] = set()
-
-    # Step 1a: Calendar-based exit (positions held > max_days)
-    if exit_cfg.calendar_exit_enabled:
-        console.print(
-            f"[bold]Step 1a: Checking for old positions (>{exit_cfg.max_hold_days} days)...[/bold]"
-        )
-        old_positions = get_positions_older_than(exit_cfg.max_hold_days)
-        for pos in old_positions:
-            symbol = pos.symbol  # ty:ignore[possibly-missing-attribute]
-            console.print(
-                f"[yellow]Calendar exit triggered for {symbol} (>{exit_cfg.max_hold_days} days)[/yellow]"
-            )
-            positions_to_close.add(symbol)
-        if not old_positions:
-            console.print(
-                f"[dim]No positions older than {exit_cfg.max_hold_days} days[/dim]"
-            )
-    else:
-        console.print("[dim]Step 1a: Calendar-based exit disabled[/dim]")
-
-    # Step 1b: EMA-based exit (long: price < EMA, short: price > EMA)
-    if exit_cfg.ema_exit_enabled:
-        console.print(
-            f"[bold]Step 1b: Checking EMA trend ({exit_cfg.ema_period}-day)...[/bold]"
-        )
-        ema_failures = get_positions_for_ema_exit(exit_cfg.ema_period)
-        for symbol, price, ema, side in ema_failures:
-            if side == "long":
-                console.print(
-                    f"[yellow]EMA exit triggered for LONG {symbol}: "
-                    f"${price:.2f} < EMA({exit_cfg.ema_period})=${ema:.2f}[/yellow]"
-                )
-            else:
-                console.print(
-                    f"[yellow]EMA exit triggered for SHORT {symbol}: "
-                    f"${price:.2f} > EMA({exit_cfg.ema_period})=${ema:.2f}[/yellow]"
-                )
-            positions_to_close.add(symbol)
-        if not ema_failures:
-            console.print("[dim]No positions triggered EMA exit[/dim]")
-    else:
-        console.print("[dim]Step 1b: EMA-based exit disabled[/dim]")
-
-    # Step 1c: Trailing stop activation (positions that hit gain threshold)
-    # Shorts use tighter thresholds (faster exits due to unlimited loss potential)
-    if exit_cfg.trailing_stop_enabled:
-        console.print(
-            f"[bold]Step 1c: Checking for trailing stop activation "
-            f"(longs >{exit_cfg.trailing_stop_activation_pct}%, "
-            f"shorts >{exit_cfg.short_trailing_stop_activation_pct}%)...[/bold]"
-        )
-        eligible_positions = get_positions_for_trailing_stop(
-            exit_cfg.trailing_stop_activation_pct,
-            exit_cfg.short_trailing_stop_activation_pct,
-        )
-
-        activated_count = 0
-        for (
-            symbol,
-            entry_price,
-            current_price,
-            gain_percent,
-            side,
-        ) in eligible_positions:
-            position_type = "LONG" if side == "long" else "SHORT"
-
-            # Use tighter trail for shorts (unlimited loss potential)
-            if side == "long":
-                trail_percent = exit_cfg.trailing_stop_trail_pct
-            else:
-                trail_percent = exit_cfg.short_trailing_stop_trail_pct
-
-            console.print(
-                f"[cyan]{position_type} {symbol} eligible for trailing stop: "
-                f"${entry_price:.2f} -> ${current_price:.2f} "
-                f"(+{gain_percent:.2f}%, will trail {trail_percent}%)[/cyan]"
-            )
-
-            # Check if this position already has a trailing stop
-            # (We'll only activate once per position)
-            orders = trading_client.get_orders(
-                GetOrdersRequest(status=QueryOrderStatus.OPEN, symbols=[symbol])
-            )
-            has_trailing_stop = any(
-                order.type == OrderType.TRAILING_STOP  # ty:ignore[possibly-missing-attribute]
-                for order in orders
-            )
-
-            if not has_trailing_stop:
-                if activate_trailing_stop(symbol, trail_percent):
-                    activated_count += 1
-            else:
-                console.print(f"[dim]  {symbol} already has trailing stop[/dim]")
-
-        if not eligible_positions:
-            console.print(
-                f"[dim]No positions with >{exit_cfg.trailing_stop_activation_pct}% gain[/dim]"
-            )
-        elif activated_count > 0:
-            console.print(
-                f"[green]Activated trailing stops for {activated_count} position(s)[/green]"
-            )
-    else:
-        console.print("[dim]Step 1c: Trailing stop mode disabled[/dim]")
-
-    # Step 1d: Close all positions meeting exit criteria
-    if positions_to_close:
-        console.print(
-            f"\n[bold]Closing {len(positions_to_close)} position(s)...[/bold]"
-        )
-        for symbol in positions_to_close:
-            close_position_with_cancel(symbol)
-    else:
-        console.print("[dim]No positions to close[/dim]")
-
-    # Step 2: Get current positions to avoid duplicates
-    console.print("\n[bold]Step 2: Getting current positions...[/bold]")
-    current_positions = {p.symbol for p in trading_client.get_all_positions()}  # ty:ignore[possibly-missing-attribute]
-    if current_positions:
-        console.print(f"[dim]Current positions: {', '.join(current_positions)}[/dim]")
-    else:
-        console.print("[dim]No current positions[/dim]")
-
-    # Step 3: Get available capital
-    console.print("\n[bold]Step 3: Checking available capital...[/bold]")
-    available_capital = get_available_capital()
-    console.print(f"[dim]Available buying power: ${available_capital:,.2f}[/dim]")
-
-    # Step 4: Analyze and filter trade ideas
-    console.print("\n[bold]Step 4: Analyzing stocks...[/bold]")
-    ticker_file = str(config.tickers.file_path)
-
-    try:
-        results = analyze(ticker_file)
-        console.print(f"[dim]Found {len(results)} potential trade ideas[/dim]")
-    except FileNotFoundError:
-        console.print(f"[red]Ticker file not found: {ticker_file}[/red]")
+    if etoro_client is None:
+        console.print("[red]eToro credentials missing; no trading cycle run[/red]")
         return
-    except Exception as e:
-        console.print(f"[red]Error analyzing stocks: {e}[/red]")
-        return
+    now = datetime.now(AMSTERDAM)
+    console.print(f"\n[bold blue]Trading cycle {now:%Y-%m-%d %H:%M %Z}[/bold blue]")
+    positions = _positions()
+    closing_ids = set()
+    if config.exit.calendar_exit_enabled:
+        cutoff = now - timedelta(days=config.exit.max_hold_days)
+        for position in positions:
+            opened = _field(position, "openDateTime", "openDate")
+            if not opened:
+                continue
+            try:
+                entry_dt = datetime.fromisoformat(opened)
+                if entry_dt.tzinfo is None:
+                    entry_dt = entry_dt.replace(tzinfo=AMSTERDAM)
+                if entry_dt < cutoff:
+                    closing_ids.add(_position_id(position))
+            except ValueError:
+                continue
+    if config.exit.ema_exit_enabled:
+        closing_ids.update(
+            _position_id(position)
+            for position, *_ in get_positions_for_ema_exit(config.exit.ema_period)
+        )
+    for position in positions:
+        if _position_id(position) in closing_ids:
+            close_position(position)
 
-    # Step 5: Filter by available capital
-    console.print("\n[bold]Step 5: Filtering by available capital...[/bold]")
-    filtered = filter_results(results, available_capital)
-    console.print(
-        f"[dim]Filtered to {len(filtered)} trades within capital constraints[/dim]"
-    )
+    if config.exit.trailing_stop_enabled:
+        for position, _, _, gain, side in get_positions_for_trailing_stop(
+            config.exit.trailing_stop_activation_pct,
+            config.exit.short_trailing_stop_activation_pct,
+        ):
+            trail = (
+                config.exit.trailing_stop_trail_pct
+                if side == "long"
+                else config.exit.short_trailing_stop_trail_pct
+            )
+            try:
+                current = float(
+                    position.get("currentRate", position.get("openRate", 0))
+                )
+                proposed = current * (
+                    1 - trail / 100 if side == "long" else 1 + trail / 100
+                )
+                existing = float(position.get("stopLossRate", 0) or 0)
+                stop_rate = proposed
+                if existing > 0:
+                    stop_rate = (
+                        max(proposed, existing)
+                        if side == "long"
+                        else min(proposed, existing)
+                    )
+                etoro_client.update_position(
+                    _position_id(position),
+                    {"stopLossRate": stop_rate, "stopLossType": "trailing"},
+                )
+                console.print(
+                    f"[cyan]Trailing stop update submitted ({gain:.2f}%): {_symbol(position)}[/cyan]"
+                )
+            except Exception as e:
+                console.print(
+                    f"[red]Trailing stop update failed for {_symbol(position)}: {e}[/red]"
+                )
 
-    # Step 6: Place orders for new trades (skip if already holding)
-    console.print("\n[bold]Step 6: Placing orders...[/bold]")
-    orders_placed = 0
-    for trade in filtered:
-        if trade.ticker not in current_positions:
-            if place_bracket_order(trade):
-                orders_placed += 1
-                # Update current positions to avoid duplicate orders in same cycle
-                current_positions.add(trade.ticker)
+    portfolio = _portfolio()
+    held = {_instrument_id(p) for p in portfolio.get("positions", [])}
+    pending = {
+        int(_field(order, "instrumentId", "instrumentID", default=-1))
+        for order in portfolio.get("ordersForOpen", []) + portfolio.get("orders", [])
+    }
+    capital = get_available_capital()
+    ideas = filter_results(analyze(str(config.tickers.file_path)), capital)
+    for trade in ideas:
+        if trade.instrument_id in held or trade.instrument_id in pending:
+            console.print(
+                f"[dim]Skipping {trade.ticker}: position/order already exists[/dim]"
+            )
         else:
-            console.print(
-                f"[dim]Skipping {trade.ticker}: already holding position[/dim]"
-            )
+            place_bracket_order(trade)
+            pending.add(trade.instrument_id)
 
-    console.print(
-        f"\n[bold green]Trading cycle complete. {orders_placed} new orders placed.[/bold green]"
-    )
+
+def calculate_run_times(open_time: datetime, close_time: datetime) -> list[datetime]:
+    duration = close_time - open_time
+    return [open_time, open_time + duration / 2, close_time - timedelta(minutes=30)]
 
 
 def sleep_until_tomorrow(now: datetime):
-    """Sleep until 4am Eastern next day."""
     tomorrow = (now + timedelta(days=1)).replace(
-        hour=4, minute=0, second=0, microsecond=0
+        hour=8, minute=0, second=0, microsecond=0
     )
-    sleep_seconds = (tomorrow - now).total_seconds()
-    console.print(
-        f"[dim]Sleeping until {tomorrow.strftime('%Y-%m-%d %H:%M:%S %Z')}[/dim]"
-    )
-    time.sleep(max(sleep_seconds, 60))  # At least 60 seconds
+    time.sleep(max((tomorrow - now).total_seconds(), 60))
 
 
 def bot_main():
-    """Main bot loop - runs continuously."""
-    exit_cfg = config.exit
-
-    console.print(f"\n[bold green]{'=' * 50}[/bold green]")
-    console.print("[bold green]Swing Trading Bot Started[/bold green]")
-    console.print(f"[bold green]{'=' * 50}[/bold green]\n")
-    console.print(f"[dim]Paper trading: {config.alpaca.paper_trading}[/dim]")
-    console.print(f"[dim]Ticker file: {config.tickers.file_path}[/dim]")
-
-    # Display exit configuration
-    console.print("[dim]Exit modes:[/dim]")
-    if exit_cfg.calendar_exit_enabled:
-        console.print(
-            f"[dim]  - Calendar: {exit_cfg.max_hold_days} days max hold[/dim]"
-        )
-    if exit_cfg.ema_exit_enabled:
-        console.print(f"[dim]  - EMA trend: {exit_cfg.ema_period}-day EMA[/dim]")
-    if exit_cfg.trailing_stop_enabled:
-        console.print(
-            f"[dim]  - Trailing stop (longs): Activate at +{exit_cfg.trailing_stop_activation_pct}%, "
-            f"trail {exit_cfg.trailing_stop_trail_pct}%[/dim]"
-        )
-        console.print(
-            f"[dim]  - Trailing stop (shorts): Activate at +{exit_cfg.short_trailing_stop_activation_pct}%, "
-            f"trail {exit_cfg.short_trailing_stop_trail_pct}%[/dim]"
-        )
-    console.print()
-
+    """Run three weekday scans across European and US sessions."""
     while True:
-        now = datetime.now(EASTERN)
-
-        # Get today's market schedule
-        schedule = get_market_schedule(now)
-
-        if schedule is None:
-            # Market closed today (weekend/holiday)
-            console.print(
-                f"[dim]{now.date()}: Market closed today, sleeping until tomorrow[/dim]"
-            )
+        now = datetime.now(AMSTERDAM)
+        if now.weekday() >= 5:
             sleep_until_tomorrow(now)
             continue
-
-        open_time, close_time = schedule
-        run_times = calculate_run_times(open_time, close_time)
-
-        console.print(
-            f"[dim]Today's schedule - Open: {open_time.strftime('%H:%M')}, Close: {close_time.strftime('%H:%M')}[/dim]"
-        )
-        console.print(
-            f"[dim]Run times: {', '.join(t.strftime('%H:%M') for t in run_times)}[/dim]"
-        )
-
-        # Find next run time
-        next_run = None
-        for rt in run_times:
-            if now < rt:
-                next_run = rt
-                break
-
+        run_times = [
+            now.replace(hour=h, minute=m, second=0, microsecond=0)
+            for h, m in ((9, 15), (16, 0), (20, 30))
+        ]
+        next_run = next((run for run in run_times if now < run), None)
         if next_run is None:
-            # All runs done for today, sleep until tomorrow
-            console.print("[dim]All trading cycles complete for today[/dim]")
             sleep_until_tomorrow(now)
             continue
-
-        # Sleep until next run time
-        sleep_seconds = (next_run - now).total_seconds()
-        if sleep_seconds > 0:
-            console.print(
-                f"[dim]Sleeping until next run at {next_run.strftime('%H:%M:%S %Z')} ({sleep_seconds / 60:.1f} minutes)[/dim]"
-            )
-            time.sleep(sleep_seconds)
-
-        # Execute trading cycle
+        time.sleep(max((next_run - now).total_seconds(), 0))
         run_trading_cycle()
 
 
 def main():
-    """Entry point for the trading bot."""
-    # Validate at least one exit mode is enabled
-    if not config.exit.any_exit_enabled:
-        console.print("[red]Error: At least one exit mode must be enabled[/red]")
-        console.print(
-            "[dim]Set EMA_EXIT=true, MAX_DAYS > 0, and/or TRAILING_STOP=true in your .env file[/dim]"
-        )
-        return
-
-    if not has_valid_credentials:
-        console.print("[red]Error: Alpaca API credentials missing or invalid[/red]")
-        console.print(
-            "[dim]Set ALPACA_API_KEY and ALPACA_SECRET_KEY in your .env file[/dim]"
-        )
-        return
-
     import sys
 
+    if not config.exit.any_exit_enabled:
+        console.print("[red]Error: at least one exit mode must be enabled[/red]")
+        return
+    if not has_valid_credentials:
+        console.print(
+            "[red]eToro API keys missing; set ETORO_API_KEY and ETORO_USER_KEY[/red]"
+        )
+        return
+    console.print(
+        f"[dim]eToro {'Demo' if config.etoro.demo_mode else 'LIVE'} account[/dim]"
+    )
     if "--scan" in sys.argv:
-        console.print("[bold yellow]Running one-time scan (dry run, no orders)...[/bold yellow]")
-        analyze(str(config.tickers.file_path))
-        return
-
-    if "--now" in sys.argv or "--once" in sys.argv:
-        console.print("[bold yellow]Running one immediate trading cycle...[/bold yellow]")
+        for idea in analyze(str(config.tickers.file_path)):
+            console.print(idea.model_dump())
+    elif "--now" in sys.argv or "--once" in sys.argv:
         run_trading_cycle()
-        return
-
-    bot_main()
+    else:
+        bot_main()
 
 
 if __name__ == "__main__":

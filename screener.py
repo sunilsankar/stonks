@@ -9,6 +9,15 @@ from rich.table import Table
 from config import config
 
 
+def _drop_partial_bar(df: pd.DataFrame) -> pd.DataFrame:
+    """Drop today's still-forming daily bar so indicators only use completed bars."""
+    if df.empty:
+        return df
+    if pd.Timestamp(df.index[-1]).normalize() >= pd.Timestamp.now().normalize():
+        return df.iloc[:-1]
+    return df
+
+
 def calculate_sma(series, window):
     return series.rolling(window=window).mean()
 
@@ -47,6 +56,10 @@ def get_current_price_and_ema(
         if isinstance(df.columns, pd.MultiIndex):
             df = df.xs(ticker, axis=1, level=1)
 
+        df = _drop_partial_bar(df)
+        if len(df) < ema_period:
+            return None
+
         df["EMA"] = calculate_ema(df["Close"], ema_period)
 
         current_price = float(df["Close"].iloc[-1])
@@ -75,6 +88,10 @@ def get_market_regime() -> bool:
         # Handle yfinance multi-index columns if present
         if isinstance(spy.columns, pd.MultiIndex):
             spy = spy.xs("SPY", axis=1, level=1)
+
+        spy = _drop_partial_bar(spy)
+        if spy.empty or len(spy) < config.analysis.sma_trend_period:
+            return True
 
         current_price = float(spy["Close"].iloc[-1])
         sma_200 = float(
@@ -161,7 +178,12 @@ def generate_execution_summary(
 
 
 def analyze_stock(
-    ticker, account_value, console, long_risk_multiplier=1.0, short_risk_multiplier=1.0
+    ticker,
+    account_value,
+    console,
+    long_risk_multiplier=1.0,
+    short_risk_multiplier=1.0,
+    usd_per_local=1.0,
 ):
     """
     Analyze a stock for both long and short opportunities.
@@ -172,6 +194,7 @@ def analyze_stock(
         console: Rich console for output
         long_risk_multiplier: Position size multiplier for longs (1.0 in bull, 0.5 in bear)
         short_risk_multiplier: Position size multiplier for shorts (0.5 in bull, 1.0 in bear)
+        usd_per_local: USD value of one unit of the instrument's quote currency
 
     Returns:
         Dict with trade details and 'side' field ('buy' or 'sell'), or None
@@ -186,6 +209,10 @@ def analyze_stock(
         # Handle yfinance multi-index columns if present
         if isinstance(df.columns, pd.MultiIndex):
             df = df.xs(ticker, axis=1, level=1)
+
+        df = _drop_partial_bar(df)
+        if df.empty or len(df) < config.analysis.sma_trend_period:
+            return None
 
         # Calculate Indicators
         df["SMA_50"] = calculate_sma(df["Close"], config.analysis.sma_entry_period)
@@ -238,6 +265,7 @@ def analyze_stock(
                 account_value=account_value,
                 risk_multiplier=long_risk_multiplier,
                 console=console,
+                usd_per_local=usd_per_local,
             )
 
         # --- SHORT STRATEGY ---
@@ -264,6 +292,7 @@ def analyze_stock(
                 account_value=account_value,
                 risk_multiplier=short_risk_multiplier,
                 console=console,
+                usd_per_local=usd_per_local,
             )
 
         return None
@@ -284,6 +313,7 @@ def _build_trade_result(
     account_value: float,
     risk_multiplier: float,
     console,
+    usd_per_local: float = 1.0,
 ) -> dict | None:
     """Build trade result dict for either long or short trades."""
     base_risk = config.analysis.base_risk_percent / 100
@@ -296,11 +326,14 @@ def _build_trade_result(
     if risk_per_share <= 0:
         return None
 
-    shares = int(max_risk_dollars // risk_per_share)
-    if shares == 0:
+    if usd_per_local <= 0:
         return None
 
-    capital_required = shares * current_close
+    shares = round(max_risk_dollars / (risk_per_share * usd_per_local), 4)
+    if shares <= 0:
+        return None
+
+    capital_required = shares * current_close * usd_per_local
 
     # Potential profit (always positive)
     potential_profit = abs(target - current_close) * shares
@@ -345,6 +378,7 @@ def _build_trade_result(
         "max_loss": max_loss,
         "sma_50": sma_50,
         "sma_200": sma_200,
+        "fx_rate": usd_per_local,
     }
 
 

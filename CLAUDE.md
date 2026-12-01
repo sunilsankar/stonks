@@ -4,7 +4,7 @@ This file provides guidance to Claude Code (claude.ai/code) when working with co
 
 ## Project Overview
 
-Python 3.14 swing trading bot using Alpaca API for automated stock analysis and order execution. Supports both long and short positions using a pullback-into-moving-average strategy with bracket orders (stop-loss + take-profit).
+Python 3.14 swing trading bot using the eToro Public API for account data and order execution (Demo by default) and Yahoo Finance daily data for screening. Supports both long and short positions using a pullback-into-moving-average strategy with market-if-touched (MIT) entries carrying attached stop-loss and take-profit.
 
 ## Tools
 
@@ -16,8 +16,8 @@ Always use retrieval tools available to you. Always prefer up to date informatio
   - Lets you fetch information from a URL and return the content.
 - Yahoo Finance MCP
   - Lets you get real time stock data for any ticker
-- Alpaca MCP
-  - Lets you analyze our current portfolio and open positions to determine our current position size and risk exposure.
+- eToro Public API docs (https://api-portal.etoro.com/)
+  - Account, positions, order execution, and instrument metadata for the broker the bot trades through
 - Context7 MCP
   - Lets you get the latest documentation for any library, framework, tools, or anything related to the project.
 
@@ -65,38 +65,46 @@ uv run python -c "from config import config; print(config)"
 
 ```
 config.py (Central Configuration)
-├── AlpacaConfig - API credentials, paper trading mode
+├── EtoroConfig - API keys, demo mode, display currency
 ├── TickerConfig - Ticker source, file path, ARK funds list
 ├── ExitConfig - EMA exit, calendar exit, trailing stops
 ├── EntryConfig - Pullback ranges, stop loss, risk:reward
 ├── AnalysisConfig - SMA periods, risk percent, regime multipliers
-└── BotConfig - Main container, timezone
+└── BotConfig - Main container
 
 main.py (Orchestration)          screener.py (Strategy Engine)
 ├── bot_main() - infinite loop   ├── analyze_stock() - long & short analysis
 ├── run_trading_cycle()          ├── SMA/EMA calculations
-├── filter_results() - capital   └── Position sizing & risk calc
-│   allocation by gain %
-├── place_bracket_order()            (handles both long & short)
-├── get_positions_older_than()       (calendar-based exit)
+├── filter_results() - capital   ├── _drop_partial_bar() - completed bars only
+│   allocation by gain %         └── FX-aware position sizing (USD risk → units)
+├── place_bracket_order()            (MIT entry with attached SL/TP)
+├── _positions() - enriched from PnL + instrument metadata
 ├── get_positions_for_ema_exit()     (trend-based exit, side-aware)
 ├── get_positions_for_trailing_stop() (trailing stop eligibility, side-aware)
-└── activate_trailing_stop()         (replace bracket with trailing stop)
+└── close_position()                 (market close order)
+
+etoro_client.py (thin httpx wrapper)
+├── get_pnl / get_balance / get_balance_history
+├── get_instruments / get_instruments_by_ids / get_rates
+├── get_eligibility (batched at 100)
+└── place_order / cancel_order / update_position / close_position
 ```
 
 **Trading Flow:**
 
-1. Bot runs 3 cycles daily (market open, midday, 30min before close)
+1. Bot runs 3 cycles on weekdays in Amsterdam time (European morning, US open, US pre-close)
 2. Checks market regime (SPY vs 200 SMA) - adjusts position sizing per direction
 3. Checks exit conditions (all enabled by default, any trigger = exit):
    - **EMA exit**: Closes longs when price < 10 EMA, shorts when price > 10 EMA (trend broken)
    - **Trailing stop (longs)**: Activates at +3% gain, then trails by 5%
    - **Trailing stop (shorts)**: Activates at +2% gain, then trails by 3% (tighter - unlimited loss)
    - **Calendar exit**: Closes positions held > 14 days (prevents dead money)
-4. Reads tickers from file, runs `analyze_stock()` on each (scans for both long and short setups)
-5. Filters by available capital, sorted by potential gain %
-6. Places bracket orders (limit + OCO stop/target) - works for both long and short
-7. Trailing stops replace brackets when profit thresholds hit (shorts use tighter params)
+4. Reads tickers from file, resolves each against eToro (instrument ID, tradability, FX rate, eligibility), runs `analyze_stock()` (scans for both long and short setups)
+5. Filters by available cash (eToro credit minus reserved order amounts), sorted by potential gain %
+6. Places MIT entry orders with attached stop-loss and take-profit - works for both long and short
+7. Trailing stops are position properties updated via PATCH when profit thresholds hit (shorts use tighter params)
+
+Screener indicator math uses completed daily bars only (today's forming bar is dropped) and sizes risk in the API's USD currency, converting to instrument units via the instrument's USD conversion rate.
 
 **Long Strategy (screener.py:analyze_stock):**
 
@@ -138,12 +146,11 @@ All configuration is centralized in `config.py`. Values can be set directly in t
 ```python
 @dataclass(frozen=True)
 class BotConfig:
-    alpaca: AlpacaConfig      # API credentials, paper trading
+    etoro: EtoroConfig        # API keys, demo mode, display currency
     tickers: TickerConfig     # Ticker source and file path
     exit: ExitConfig          # Exit strategy settings
     entry: EntryConfig        # Entry strategy settings
     analysis: AnalysisConfig  # Analysis parameters
-    timezone: str = "US/Eastern"
 ```
 
 ### Environment Variables
@@ -152,9 +159,10 @@ Required in `.env`:
 
 | Variable | Description | Default |
 |----------|-------------|---------|
-| `ALPACA_API_KEY` | Alpaca API key | Required |
-| `ALPACA_SECRET_KEY` | Alpaca secret key | Required |
-| `ALPACA_PAPER` | Paper trading mode | `true` |
+| `ETORO_API_KEY` | eToro Public API key | Required |
+| `ETORO_USER_KEY` | eToro user key (Demo and Real have separate keys) | Required |
+| `ETORO_DEMO` | Demo trading mode | `true` |
+| `DISPLAY_CURRENCY` | Dashboard display currency | `EUR` |
 
 Ticker configuration:
 

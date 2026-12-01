@@ -5,6 +5,7 @@ Periodically snapshots equity and positions into a local SQLite database (WAL mo
 """
 
 import collections
+from datetime import datetime
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 import json
 import os
@@ -14,27 +15,12 @@ import threading
 import time
 from urllib.parse import parse_qs, urlparse
 
-from alpaca.trading.client import TradingClient
-from alpaca.trading.enums import QueryOrderStatus
-from alpaca.trading.requests import GetOrdersRequest, GetPortfolioHistoryRequest
-
 from config import config
+from etoro_client import etoro_client
 
 DB_PATH = Path("stonks.db")
 LOG_PATH = Path("bot.log")
 HTML_PATH = Path(__file__).parent / "dashboard.html"
-
-# shortcut: unauthenticated client fallback when keys missing, user must set ALPACA_API_KEY and ALPACA_SECRET_KEY in .env
-trading_client: TradingClient | None = None
-if config.alpaca.api_key and config.alpaca.secret_key:
-    try:
-        trading_client = TradingClient(
-            config.alpaca.api_key,
-            config.alpaca.secret_key,
-            paper=config.alpaca.paper_trading,
-        )
-    except Exception as e:
-        print(f"Warning: Failed to initialize Alpaca TradingClient: {e}")
 
 
 def get_db() -> sqlite3.Connection:
@@ -70,71 +56,45 @@ def read_recent_logs(max_lines: int = 200) -> list[str]:
 
 
 def serialize_position(p) -> dict:
-    qty = float(p.qty) if getattr(p, "qty", None) is not None else 0.0
+    qty = float(p.get("units", p.get("amount", 0)) or 0)
+    pnl_data = p.get("unrealizedPnL", {})
+    pnl = (
+        float(p.get("pnL", pnl_data.get("pnL", 0)) or 0)
+        if isinstance(pnl_data, dict)
+        else float(p.get("pnL", pnl_data) or 0)
+    )
+    entry = float(p.get("openRate", 0) or 0)
+    current = float(p.get("closeRate", entry) or entry)
+    symbol = str(
+        p.get(
+            "internalSymbolFull",
+            p.get("symbol", p.get("instrumentID", p.get("instrumentId", ""))),
+        )
+    )
     return {
-        "symbol": str(p.symbol),
+        "symbol": symbol,
         "qty": qty,
-        "side": "long" if qty > 0 else "short",
-        "avg_entry_price": (
-            float(p.avg_entry_price)
-            if getattr(p, "avg_entry_price", None) is not None
-            else 0.0
-        ),
-        "current_price": (
-            float(p.current_price)
-            if getattr(p, "current_price", None) is not None
-            else 0.0
-        ),
-        "market_value": (
-            float(p.market_value)
-            if getattr(p, "market_value", None) is not None
-            else 0.0
-        ),
-        "unrealized_pl": (
-            float(p.unrealized_pl)
-            if getattr(p, "unrealized_pl", None) is not None
-            else 0.0
-        ),
-        "unrealized_plpc": (
-            float(p.unrealized_plpc) * 100
-            if getattr(p, "unrealized_plpc", None) is not None
-            else 0.0
-        ),
+        "side": "long" if p.get("isBuy", True) else "short",
+        "avg_entry_price": entry,
+        "current_price": current,
+        "market_value": float(p.get("amount", 0) or 0),
+        "unrealized_pl": pnl,
+        "unrealized_plpc": pnl / float(p.get("amount", 1) or 1) * 100,
     }
 
 
 def serialize_order(o) -> dict:
-    side_val = getattr(o.side, "value", o.side)
-    type_obj = getattr(o, "order_type", None) or getattr(o, "type", None)
-    type_val = getattr(type_obj, "value", str(type_obj)) if type_obj else "unknown"
-    class_obj = getattr(o, "order_class", None)
-    class_val = getattr(class_obj, "value", str(class_obj)) if class_obj else "simple"
-
     return {
-        "id": str(o.id),
-        "symbol": str(o.symbol),
-        "qty": float(o.qty) if getattr(o, "qty", None) is not None else 0.0,
-        "side": str(side_val).lower(),
-        "type": str(type_val).lower(),
-        "order_class": str(class_val).lower(),
-        "limit_price": (
-            float(o.limit_price)
-            if getattr(o, "limit_price", None) is not None
-            else None
-        ),
-        "stop_price": (
-            float(o.stop_price) if getattr(o, "stop_price", None) is not None else None
-        ),
-        "trail_percent": (
-            float(o.trail_percent)
-            if getattr(o, "trail_percent", None) is not None
-            else None
-        ),
-        "submitted_at": (
-            o.submitted_at.isoformat()
-            if getattr(o, "submitted_at", None) is not None
-            else None
-        ),
+        "id": str(o.get("orderId", o.get("orderID", ""))),
+        "symbol": str(o.get("internalSymbolFull", o.get("instrumentId", ""))),
+        "qty": float(o.get("units", 0) or 0),
+        "side": str(o.get("transaction", "buy")).lower(),
+        "type": str(o.get("orderType", "mit")).lower(),
+        "order_class": "position-protection",
+        "limit_price": o.get("triggerRate"),
+        "stop_price": o.get("stopLossRate"),
+        "trail_percent": None,
+        "submitted_at": o.get("createDate"),
     }
 
 
@@ -146,7 +106,7 @@ _state_cache: dict = {
 
 
 def fetch_fresh_state() -> dict:
-    if trading_client is None:
+    if etoro_client is None:
         return {
             "account": {
                 "equity": 0.0,
@@ -155,46 +115,51 @@ def fetch_fresh_state() -> dict:
                 "day_pnl": 0.0,
                 "day_pnl_pct": 0.0,
                 "status": "UNCONFIGURED",
-                "currency": "USD",
-                "paper": config.alpaca.paper_trading,
+                "currency": config.etoro.display_currency,
+                "paper": config.etoro.demo_mode,
             },
             "positions": [],
             "orders": [],
             "logs": read_recent_logs(),
             "timestamp": time.strftime("%Y-%m-%d %H:%M:%S"),
-            "error": "Alpaca API credentials missing. Set ALPACA_API_KEY and ALPACA_SECRET_KEY in .env",
+            "error": "eToro API keys missing. Set ETORO_API_KEY and ETORO_USER_KEY in .env",
         }
 
-    account = trading_client.get_account()
-    equity_val = getattr(account, "equity", None)
-    equity = float(equity_val) if equity_val is not None else 0.0
-    cash_val = getattr(account, "cash", None)
-    cash = float(cash_val) if cash_val is not None else 0.0
-    bp_val = getattr(account, "buying_power", None)
-    buying_power = float(bp_val) if bp_val is not None else 0.0
-    last_equity_val = getattr(account, "last_equity", None)
-    last_equity = float(last_equity_val) if last_equity_val is not None else equity
-    day_pnl = equity - last_equity
-    day_pnl_pct = (day_pnl / last_equity * 100) if last_equity > 0 else 0.0
-
-    raw_positions = trading_client.get_all_positions()
-    positions = [serialize_position(p) for p in raw_positions]
-
-    raw_orders = trading_client.get_orders(
-        GetOrdersRequest(status=QueryOrderStatus.OPEN)
+    pnl_data = etoro_client.get_pnl()
+    portfolio = pnl_data.get("clientPortfolio", pnl_data)
+    balance_data = etoro_client.get_balance(config.etoro.display_currency)
+    balance = balance_data.get("balance", balance_data)
+    details = balance.get("equityDetails", {})
+    exchange_rate = float(balance.get("exchangeRate", 1) or 1)
+    equity = float(balance.get("displayBalance", balance.get("balance", 0)) or 0)
+    cash = float(details.get("available", 0) or 0) * exchange_rate
+    reserved = sum(
+        float(o.get("amount", 0) or 0) for o in portfolio.get("ordersForOpen", [])
     )
-    orders = [serialize_order(o) for o in raw_orders]
+    buying_power = (
+        max(0, float(portfolio.get("credit", 0) or 0) - reserved) * exchange_rate
+    )
+    positions = [serialize_position(p) for p in portfolio.get("positions", [])]
+    for position in positions:
+        position["market_value"] *= exchange_rate
+        position["unrealized_pl"] *= exchange_rate
+    orders = [
+        serialize_order(o)
+        for o in (portfolio.get("ordersForOpen", []) + portfolio.get("orders", []))
+    ]
 
     return {
         "account": {
             "equity": round(equity, 2),
             "cash": round(cash, 2),
             "buying_power": round(buying_power, 2),
-            "day_pnl": round(day_pnl, 2),
-            "day_pnl_pct": round(day_pnl_pct, 2),
-            "status": str(getattr(account, "status", "ACTIVE")),
-            "currency": str(getattr(account, "currency", "USD")),
-            "paper": config.alpaca.paper_trading,
+            "day_pnl": round(
+                float(portfolio.get("unrealizedPnL", 0) or 0) * exchange_rate, 2
+            ),
+            "day_pnl_pct": 0.0,
+            "status": "ACTIVE",
+            "currency": config.etoro.display_currency,
+            "paper": config.etoro.demo_mode,
         },
         "positions": positions,
         "orders": orders,
@@ -226,7 +191,7 @@ def get_state(force: bool = False) -> dict:
         with _cache_lock:
             if _state_cache["data"] is not None:
                 cached = dict(_state_cache["data"])
-                cached["error"] = f"Alpaca API error: {e}"
+                cached["error"] = f"eToro API error: {e}"
                 cached["logs"] = read_recent_logs()
                 return cached
             return {
@@ -237,8 +202,8 @@ def get_state(force: bool = False) -> dict:
                     "day_pnl": 0.0,
                     "day_pnl_pct": 0.0,
                     "status": "ERROR",
-                    "currency": "USD",
-                    "paper": config.alpaca.paper_trading,
+                    "currency": config.etoro.display_currency,
+                    "paper": config.etoro.demo_mode,
                 },
                 "positions": [],
                 "orders": [],
@@ -268,8 +233,8 @@ def get_history(hours: int = 24) -> list[dict]:
 
 
 def backfill_history() -> None:
-    """Seeds equity history from Alpaca on startup if database has no records."""
-    if trading_client is None:
+    """eToro exposes daily balance history; minute snapshots fill the recent chart."""
+    if etoro_client is None:
         return
     try:
         with get_db() as conn:
@@ -277,23 +242,14 @@ def backfill_history() -> None:
             if count_row and count_row[0] > 0:
                 return
 
-        req = GetPortfolioHistoryRequest(period="1M", timeframe="1D")
-        hist = trading_client.get_portfolio_history(req)
-        timestamps = getattr(hist, "timestamp", None)
-        equities = getattr(hist, "equity", None)
-        profits = getattr(hist, "profit_loss", None)
-        if not timestamps or not equities:
-            return
-
+        history = etoro_client.get_balance_history(config.etoro.display_currency)
         records = []
-        for i in range(len(timestamps)):
-            ts = int(timestamps[i])
-            eq = float(equities[i]) if equities[i] is not None else 0.0
-            pnl = (
-                float(profits[i])
-                if (profits and i < len(profits) and profits[i] is not None)
-                else 0.0
+        for point in history.get("balances", history.get("history", [])):
+            ts = int(datetime.fromisoformat(point["date"][:10]).timestamp())
+            eq = float(
+                point.get("displayTotalBalance", point.get("totalBalance", 0)) or 0
             )
+            pnl = float(point.get("displayTotalPnl", point.get("totalPnl", 0)) or 0)
             records.append((ts, eq, eq, eq, pnl, 0))
 
         if records:
@@ -303,7 +259,7 @@ def backfill_history() -> None:
                     records,
                 )
             print(
-                f"Backfilled {len(records)} equity points from Alpaca portfolio history."
+                f"Backfilled {len(records)} equity points from eToro balance history."
             )
     except Exception as e:
         # shortcut: best-effort history backfill, skips cleanly on error and relies on minute snapshots
