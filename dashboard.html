@@ -276,6 +276,10 @@
     tr:last-child td { border-bottom: none; }
     tr:hover td { background: rgba(255, 255, 255, 0.02); }
 
+    /* Direction accent: left edge tinted by side for instant scanning */
+    tr.row-long td:first-child { border-left: 3px solid var(--green); }
+    tr.row-short td:first-child { border-left: 3px solid var(--red); }
+
     .empty-state {
       padding: 32px 16px;
       text-align: center;
@@ -375,9 +379,14 @@
         <div id="val-positions-sub" class="card-sub">No active exposure</div>
       </div>
       <div class="card">
+        <div class="card-title">Open Exposure</div>
+        <div id="val-exposure" class="card-value">€0.00</div>
+        <div id="val-exposure-sub" class="card-sub">Unrealized: €0.00</div>
+      </div>
+      <div class="card">
         <div class="card-title">Pending Orders</div>
         <div id="val-orders-count" class="card-value">0</div>
-        <div id="val-orders-sub" class="card-sub">Bracket limit orders</div>
+        <div id="val-orders-sub" class="card-sub">MIT entry orders</div>
       </div>
     </div>
 
@@ -411,12 +420,13 @@
                 <th>Qty</th>
                 <th>Entry</th>
                 <th>Current</th>
-                <th>Value</th>
-                <th>Return</th>
+                <th>Exposure</th>
+                <th>P&amp;L</th>
+                <th>P&amp;L %</th>
               </tr>
             </thead>
             <tbody id="positions-body">
-              <tr><td colspan="7" class="empty-state">Loading positions...</td></tr>
+              <tr><td colspan="8" class="empty-state">Loading positions...</td></tr>
             </tbody>
           </table>
         </div>
@@ -484,6 +494,8 @@
     const valCash = document.getElementById('val-cash');
     const valPositionsCount = document.getElementById('val-positions-count');
     const valPositionsSub = document.getElementById('val-positions-sub');
+    const valExposure = document.getElementById('val-exposure');
+    const valExposureSub = document.getElementById('val-exposure-sub');
     const valOrdersCount = document.getElementById('val-orders-count');
     const valOrdersSub = document.getElementById('val-orders-sub');
 
@@ -555,22 +567,31 @@
       const shorts = positions.filter(p => p.side === 'short').length;
       valPositionsSub.textContent = positions.length === 0 ? 'No active exposure' : `${longs} Long · ${shorts} Short`;
 
+      // Aggregate exposure across open positions
+      const exposureTotal = positions.reduce((s, p) => s + (p.market_value || 0), 0);
+      const pnlTotal = positions.reduce((s, p) => s + (p.unrealized_pl || 0), 0);
+      valExposure.textContent = fmtCurrency(exposureTotal);
+      const pnlPositive = pnlTotal >= 0;
+      valExposureSub.textContent = `Unrealized: ${pnlPositive ? '+' : ''}${fmtCurrency(pnlTotal)}`;
+      valExposureSub.className = 'card-sub ' + (pnlPositive ? 'positive' : 'negative');
+
       if (positions.length === 0) {
-        positionsBody.innerHTML = '<tr><td colspan="7" class="empty-state">No open positions</td></tr>';
+        positionsBody.innerHTML = '<tr><td colspan="8" class="empty-state">No open positions</td></tr>';
       } else {
         positionsBody.innerHTML = positions.map(p => {
           const retPositive = (p.unrealized_pl || 0) >= 0;
           const retClass = retPositive ? 'positive' : 'negative';
           const sideClass = p.side === 'long' ? 'badge-long' : 'badge-short';
           return `
-            <tr>
+            <tr class="row-${p.side}">
               <td><strong>${p.symbol}</strong></td>
               <td><span class="badge ${sideClass}">${p.side.toUpperCase()}</span></td>
               <td>${p.qty}</td>
               <td>${fmtPrice(p.avg_entry_price)}</td>
               <td>${fmtPrice(p.current_price)}</td>
               <td>${fmtCurrency(p.market_value)}</td>
-              <td class="${retClass}"><strong>${retPositive ? '+' : ''}${fmtCurrency(p.unrealized_pl)}</strong> (${fmtPct(p.unrealized_plpc)})</td>
+              <td class="${retClass}"><strong>${retPositive ? '+' : ''}${fmtCurrency(p.unrealized_pl)}</strong></td>
+              <td class="${retClass}"><strong>${fmtPct(p.unrealized_plpc)}</strong></td>
             </tr>
           `;
         }).join('');
